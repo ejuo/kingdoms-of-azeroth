@@ -269,8 +269,25 @@ const PLAYER_BASE = { x: 620, y: 1150 };
 const ENEMY_BASE  = { x: 2580, y: 1150 };
 
 /* ============================== HELPERS ============================== */
-const rand = (a,b) => a + Math.random() * (b - a);
+// Switchable randomness source (T5.1): world generation runs on a seeded
+// mulberry32 so a given ?seed reproduces the same world; runtime behaviour
+// (tree falling, AI, particles) keeps using Math.random via activeRnd.
+let activeRnd = Math.random;
+const rand = (a,b) => a + activeRnd() * (b - a);
 const randi = (a,b) => Math.floor(rand(a, b + 1));
+function mulberry32(seed) { // T5.1 seeded RNG factory
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function worldSeed() { // ?seed=N from the URL, else the constant 1337
+  const v = parseInt(new URLSearchParams(location.search).get("seed"), 10);
+  return Number.isFinite(v) ? v >>> 0 : 1337;
+}
 const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
 const dist = (x1,y1,x2,y2) => Math.hypot(x2-x1, y2-y1);
 const fmtTime = s => String(Math.floor(s/60)).padStart(2,"0") + ":" + String(Math.floor(s%60)).padStart(2,"0");
@@ -325,7 +342,29 @@ const GRID_CLEAR = 14; // grid clearance: cell centre must keep this gap to an o
 const TREE_R = 16, MINE_R = 28; // collision radii of tree trunk / mine face
 let topologyVersion = 0, blockedGrid = null, blockedGridVersion = -1;
 let treeIndex = null; // Map "bx,by" -> trees[] in that 64px bucket, rebuilt on topology change
-function bumpTopology() { topologyVersion++; treeIndex = null; } // invalidate cached blocked grid + tree index
+/* T5.7: dirty-rectangle grid invalidation. bumpTopology(reason, dirtyRect)
+   bumps the version (lazy rebuild preserved: cellBlocked rebuilds on next
+   query) and accumulates a CELL rect {cx0,cy0,cx1,cy1} (inclusive) in
+   pendingDirty. rebuildBlockedGrid recomputes only those cells when the
+   union is <= 30% of the grid (1440 of 4800 cells); a bump without a rect
+   (null sentinel) or a dirty union over 30% falls back to a full rebuild.
+   treeIndex is still dropped wholesale (900 trees, cheap vs the grid). */
+let pendingDirty = []; // cell rects accumulated since the last rebuild
+window.__gridStats = { rebuilds: 0, fullRebuilds: 0, patchedRebuilds: 0, lastDirtyCells: 0, lastPatchedCells: 0, lastReason: null };
+function bumpTopology(reason, dirtyRect) {
+  topologyVersion++; treeIndex = null;
+  pendingDirty.push(dirtyRect || null); // null = unknown extent -> full rebuild
+}
+/* World rect -> inclusive cell rect, clamped to the grid. */
+function worldRectToCells(x0, y0, x1, y1) {
+  const gw = WORLD_W / TILE, gh = WORLD_H / TILE;
+  return { cx0: clamp(Math.floor(x0 / TILE), 0, gw - 1), cy0: clamp(Math.floor(y0 / TILE), 0, gh - 1),
+            cx1: clamp(Math.floor(x1 / TILE), 0, gw - 1), cy1: clamp(Math.floor(y1 / TILE), 0, gh - 1) };
+}
+function dirtyRectForCircle(x, y, r, pad = 0) { return worldRectToCells(x - r - pad, y - r - pad, x + r + pad, y + r + pad); }
+function dirtyRectForBuilding(b, pad = GRID_CLEAR) {
+  return worldRectToCells(b.x - b.w / 2 - pad, b.y - b.h / 2 - pad, b.x + b.w / 2 + pad, b.y + b.h / 2 + pad);
+}
 function buildTreeIndex() {
   treeIndex = new Map();
   for (const t of trees) { const k = Math.floor(t.x / 64) + "," + Math.floor(t.y / 64);
@@ -348,6 +387,15 @@ function buildPropIndex() {
   }
 }
 /* Trees whose centres lie within `reach` of (x,y) — bucket query only. */
+/* T5.4 (TECH-11): resolveCollision / sanitizeDestination / pointBlocked /
+   segmentFree / gridBlocked query trees through this helper (and props
+   through propsNear / propsInRect), re-queried on every push-out pass
+   because the unit position changes after each push. No linear scan of all
+   ~900 trees or all props remains in resolveCollision/sanitizeDestination:
+   their only remaining full-array loops are over buildings and mines
+   (<= ~20 each). A 64px bucket holds ~0.48 trees on average, so a typical
+   treesNear call inspects a handful of trees instead of 900 (measured
+   indirectly by the FPS gate; no per-frame instrumentation added). */
 function treesNear(x, y, reach) {
   if (!treeIndex) buildTreeIndex();
   const out = [];
@@ -623,6 +671,29 @@ function gridBlocked(x, y) {
 }
 function rebuildBlockedGrid() {
   const gw = WORLD_W / TILE, gh = WORLD_H / TILE;
+  const dirty = pendingDirty; pendingDirty = [];
+  // Dirty-cell estimate: sum of rect areas (an upper bound on the union).
+  // > 30% of the grid (1440 cells) or a null sentinel -> full rebuild.
+  let dirtyCells = 0, needsFull = !blockedGrid || dirty.length === 0;
+  for (const r of dirty) {
+    if (!r) { needsFull = true; break; }
+    dirtyCells += (r.cx1 - r.cx0 + 1) * (r.cy1 - r.cy0 + 1);
+  }
+  if (dirtyCells > 1440) needsFull = true;
+  window.__gridStats.rebuilds++;
+  window.__gridStats.lastDirtyCells = needsFull ? gw * gh : dirtyCells;
+  if (!needsFull) { // patch only the dirty cell rects
+    let patched = 0;
+    for (const r of dirty) for (let cy = r.cy0; cy <= r.cy1; cy++)
+      for (let cx = r.cx0; cx <= r.cx1; cx++) {
+        blockedGrid[cy * gw + cx] = gridBlocked(cx * TILE + TILE/2, cy * TILE + TILE/2) ? 1 : 0; patched++;
+      }
+    blockedGridVersion = topologyVersion;
+    window.__gridStats.patchedRebuilds++; window.__gridStats.lastPatchedCells = patched; window.__gridStats.totalPatchedCells = (window.__gridStats.totalPatchedCells || 0) + patched;
+    console.log('[grid] patched', patched, 'cells (dirty est.', dirtyCells, ')');
+    return;
+  }
+  window.__gridStats.fullRebuilds++;
   const g = new Uint8Array(gw * gh);
   for (let cy = 0; cy < gh; cy++) for (let cx = 0; cx < gw; cx++)
     g[cy * gw + cx] = gridBlocked(cx * TILE + TILE/2, cy * TILE + TILE/2) ? 1 : 0;
@@ -705,10 +776,18 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
       while (came.has(k)) { const [px, py] = k.split(",").map(Number); pts.unshift({ x: px * TILE + TILE/2, y: py * TILE + TILE/2 }); k = came.get(k); }
       // String-pull: shortcut only across verified-free segments, so the
       // path hugs no corners through obstacle edges.
+      // T5.7 limits: <= 12 probes per anchor, <= 300 segmentFree calls per
+      // findPath; on exhaustion fall back to the next cell centre (j = i),
+      // exactly as before — never skip a cell the shortcut did not verify.
+      let segCalls = 0;
       const smoothed = []; let anchor = { x: sx, y: sy }, i = 0;
       while (i < pts.length) {
         let j = -1;
-        for (let t = pts.length - 1; t >= i; t--) if (segmentFree(anchor.x, anchor.y, pts[t].x, pts[t].y, clear)) { j = t; break; }
+        let probes = 0;
+        for (let t = pts.length - 1; t >= i && probes < 12 && segCalls < 300; t--) {
+          probes++; segCalls++;
+          if (segmentFree(anchor.x, anchor.y, pts[t].x, pts[t].y, clear)) { j = t; break; }
+        }
         if (j < 0) j = i; // next cell centre: progress, resolveCollision guards
         smoothed.push(pts[j]); anchor = pts[j]; i = j + 1;
       }
@@ -717,7 +796,7 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
       // smoothed path plus a blocked segment is not a successful path.
       // Otherwise the path ends on the nearestFree goal-cell centre, which
       // nearestFree validated with pointBlocked — never inside an obstacle.
-      if (segmentFree(anchor.x, anchor.y, tx, ty, clear)) smoothed.push({ x: tx, y: ty });
+      if (segCalls < 300 && segmentFree(anchor.x, anchor.y, tx, ty, clear)) { segCalls++; smoothed.push({ x: tx, y: ty }); }
       if (!smoothed.length) return null;
       return smoothed;
     }
@@ -1213,13 +1292,14 @@ function spawnUnit(type, team, x, y) {
 }
 function spawnBuilding(type, team, x, y, instant = false) {
   const d = BUILDINGS[type];
-  bumpTopology();
+  bumpTopology("spawnBuilding", worldRectToCells(x - d.w / 2 - GRID_CLEAR, y - d.h / 2 - GRID_CLEAR, x + d.w / 2 + GRID_CLEAR, y + d.h / 2 + GRID_CLEAR));
   const b = { id:entityId++, kind:"building", type, team, x, y, w:d.w, h:d.h,
     hp: d.hp, maxHp:d.hp, armor: d.armor || 0, radius: Math.max(d.w, d.h)/2 - 8,
     underConstruction: !instant, progress: instant ? 1 : 0,
     buildTime: d.buildTime, builder:null, repairer:null, queue:[], queueTimer:0,
     attackTimer:0, rallyX: x, rallyY: y + d.h/2 + 60, dead:false, flash:0 };
   buildings.push(b);
+  invalidateDepositCache(); // T5.8: a new deposit candidate appeared
   // Default rally must not sit inside this (or any) building / obstacle:
   // validate with the same helper as right-click rally (T2.9, clear=18).
   const free = nearestFreePoint(b.rallyX, b.rallyY, 18);
@@ -1287,12 +1367,23 @@ function canPlaceBySize(w, h, x, y) {
 /* Drop-off: gold -> nearest completed Town Hall; lumber -> nearest completed
    lumber mill OR Town Hall (WC2: mills are lumber drop-offs, not gold ones).
    Multiple Town Halls are supported, so expansion to a second mine works. */
+/* T5.8: nearestDeposit is NOT hashed (only 5-15 buildings) - a per-(team,
+   kind) cache of eligible deposits instead, invalidated in spawnBuilding
+   and dealDamage (plus completion / cancel, which also change eligibility).
+   The cached list preserves buildings[] order, so the strict-< nearest
+   tie-break is identical to the old linear scan. */
+const depositCache = new Map(); // "team:kind" -> [buildings]
+function invalidateDepositCache() { depositCache.clear(); }
 function nearestDeposit(team, x, y, kind) {
-  let best=null, bd=1e9;
-  for (const b of buildings) if (b.team===team && !b.underConstruction && !b.dead &&
-      (b.type==="townHall" || (kind==="tree" && b.type==="lumberMill"))) {
-    const d = dist(x, y, b.x, b.y); if (d < bd) { bd=d; best=b; }
+  const key = team + ":" + kind;
+  let list = depositCache.get(key);
+  if (!list) {
+    list = buildings.filter(b => b.team === team && !b.underConstruction && !b.dead &&
+      (b.type === "townHall" || (kind === "tree" && b.type === "lumberMill")));
+    depositCache.set(key, list);
   }
+  let best = null, bd = 1e9;
+  for (const b of list) if (!b.dead && !b.underConstruction) { const d = dist(x, y, b.x, b.y); if (d < bd) { bd = d; best = b; } }
   return best;
 }
 /* Approach point for a harvest node. The old version used a single fixed
@@ -1739,9 +1830,46 @@ function pickNodeAt(wx, wy) {
   for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && isExplored(t.x, t.y) && dist(wx, wy, t.x, t.y) < 18) return t;
   return null;
 }
+/* T5.8 unit spatial hash: 128px buckets, one Map per team (isVisible /
+   seenByTeam only need one team). Rebuilt ONCE per frame at the top of
+   loop(), before updateUnit. Units move <= 136 * 0.05 = 6.8px per step, so
+   every query is expanded by a 16px margin and the hash stays valid for
+   the whole frame. No randomness anywhere in the hash. When the hash has
+   not been built yet (pre-start render), callers fall back to a linear
+   scan, preserving the old behaviour exactly. Max sight is 340 (archer),
+   so a sight query covers at most ceil((2*340+32)/128)+1 = 7 buckets per
+   axis - well inside the 5x5 estimate for typical ranges. */
+const UNIT_HASH_CELL = 128;
+const MAX_SIGHT = Math.max(...Object.values(UNITS).map(u => u.sight));
+let unitHash = {}; // team -> Map "bx,by" -> [units]
+let unitHashReady = false;
+function buildUnitHash() {
+  unitHash = {};
+  for (const u of units) {
+    if (u.dead) continue;
+    const m = unitHash[u.team] || (unitHash[u.team] = new Map());
+    const k = Math.floor(u.x / UNIT_HASH_CELL) + "," + Math.floor(u.y / UNIT_HASH_CELL);
+    if (!m.has(k)) m.set(k, []); m.get(k).push(u);
+  }
+  unitHashReady = true;
+}
+/* Units of `team` in buckets covering (x,y) +/- r (margin already included
+   by the caller). Returns null when the hash is not built yet. */
+function unitHashQuery(x, y, r, team) {
+  if (!unitHashReady) return null;
+  const m = unitHash[team]; if (!m) return [];
+  const out = [];
+  for (let by = Math.floor((y - r) / UNIT_HASH_CELL); by <= Math.floor((y + r) / UNIT_HASH_CELL); by++)
+    for (let bx = Math.floor((x - r) / UNIT_HASH_CELL); bx <= Math.floor((x + r) / UNIT_HASH_CELL); bx++) {
+      const bucket = m.get(bx + "," + by); if (bucket) out.push(...bucket);
+    }
+  return out;
+}
 function isVisible(e) {
   if (e.team === "blue") return true; // buildings are gated by explored (rectExplored), not by current sight
-  for (const u of units) if (u.team === "blue" && !u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
+  const cand = unitHashQuery(e.x, e.y, MAX_SIGHT + 16, "blue");
+  if (cand) for (const u of cand) if (!u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
+  else for (const u of units) if (u.team === "blue" && !u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
   for (const b of buildings) if (b.team === "blue" && !b.dead && !b.underConstruction && dist(b.x, b.y, e.x, e.y) < 260) return true;
   return false;
 }
@@ -1752,7 +1880,9 @@ function rectExplored(x1, y1, x2, y2) {
 }
 /* Current (not merely explored) visibility for blue: unit sight + 260 of built blue buildings. */
 function isPointVisible(x, y) {
-  for (const u of units) if (u.team === "blue" && !u.dead && dist(u.x, u.y, x, y) < u.sight) return true;
+  const cand = unitHashQuery(x, y, MAX_SIGHT + 16, "blue");
+  if (cand) for (const u of cand) if (!u.dead && dist(u.x, u.y, x, y) < u.sight) return true;
+  else for (const u of units) if (u.team === "blue" && !u.dead && dist(u.x, u.y, x, y) < u.sight) return true;
   for (const b of buildings) if (b.team === "blue" && !b.dead && !b.underConstruction && dist(b.x, b.y, x, y) < 260) return true;
   return false;
 }
@@ -1765,7 +1895,9 @@ function isExplored(x, y) {
 /* Can `team` currently see entity `e` (unit sight / completed-building sight)?
    Used so the AI respects fog too: it may only strike a base it has scouted. */
 function seenByTeam(e, team) {
-  for (const u of units) if (u.team === team && !u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
+  const cand = unitHashQuery(e.x, e.y, MAX_SIGHT + 16, team);
+  if (cand) for (const u of cand) if (!u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
+  else for (const u of units) if (u.team === team && !u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
   for (const b of buildings) if (b.team === team && !b.dead && !b.underConstruction && dist(b.x, b.y, e.x, e.y) < 260) return true;
   return false;
 }
@@ -1780,7 +1912,11 @@ function dealDamage(target, amount, attackerTeam, attacker) {
   target.flash = .12;
   if (target.hp <= 0 && !target.dead) {
     target.hp = 0; target.dead = true; deadDirty = true;
-    if (target.kind === "building" || target.kind === "mine") bumpTopology();
+    if (target.kind === "building" || target.kind === "mine") {
+      bumpTopology("death:" + target.kind,
+        target.kind === "building" ? dirtyRectForBuilding(target) : dirtyRectForCircle(target.x, target.y, MINE_R, GRID_CLEAR));
+      invalidateDepositCache(); // T5.8: a deposit may have been lost
+    }
     if (target.kind === "unit") { burst(target.x, target.y - 18, "#c94a38", 14); burst(target.x, target.y - 12, "#8a8a8a", 8); }
     else if (target.kind === "building") { burst(target.x, target.y - 10, "#a9824f", 24); burst(target.x, target.y - 20, "#e8c66a", 10); }
     else if (target.kind === "mine") burst(target.x, target.y - 10, "#ffd94d", 18);
@@ -1817,7 +1953,16 @@ function findEnemyInRange(x, y, range, team, includeBuildings, attackerRect = nu
     if (gap < range && gap < gapByTier[tier]) { gapByTier[tier] = gap; bestByTier[tier] = cand; }
   };
   // Includes harvesting peons: they are soft targets; getting hit makes them flee.
-  for (const u of units) if (u.team !== team && !u.dead) {
+  // T5.8: enemies come from the per-team hash (the only other team is the
+  // enemy). Query radius covers gap < range for the widest unit (radius 16)
+  // plus the 16px hash margin; with attackerRect it additionally covers the
+  // whole building rect, so corner stand-offs are not missed. Fallback:
+  // linear scan when the hash has not been built yet.
+  const enemyTeam = team === "blue" ? "red" : "blue";
+  const queryR = attackerRect ? range + 16 + Math.hypot(attackerRect.w / 2, attackerRect.h / 2) + 16 : range + 32;
+  const cand = unitHashQuery(x, y, queryR, enemyTeam);
+  const unitCandidates = cand || units.filter(u => u.team !== team);
+  for (const u of unitCandidates) if (u.team !== team && !u.dead) {
     if (requireLOS && !hasLOS(u.x, u.y)) continue;
     const gap = attackerRect ? rectDist(u.x, u.y, attackerRect) - u.radius : dist(x, y, u.x, u.y) - u.radius;
     consider(u.type === "peon" ? 1 : 0, u, gap);
@@ -1872,6 +2017,29 @@ function approachForLOS(u, t) {
 }
 
 /* ============================== UPDATES ============================== */
+/* T5.8 idle-tree search: expanding bucket rings over treeIndex instead of
+   scanning all ~900 trees. Filters are exactly the old ones (alive, not
+   falling, loads > 0, not the avoided node while avoidUntil holds). Rings
+   stop once the next ring's minimum possible distance ((r)*64, Chebyshev
+   lower bound for ring r+1) cannot beat the best tree found so far. */
+function nearestTreeRing(x, y, u) {
+  if (!treeIndex) buildTreeIndex();
+  const bx0 = Math.floor(x / 64), by0 = Math.floor(y / 64);
+  let best = null, bd = Infinity;
+  for (let r = 0; r <= 64; r++) {
+    for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
+      const bucket = treeIndex.get((bx0 + dx) + "," + (by0 + dy)); if (!bucket) continue;
+      for (const t of bucket) {
+        if (t.dead || t.falling || !(t.loads > 0)) continue;
+        if (u && t.id === u.avoidNodeId && elapsed < u.avoidUntil) continue;
+        const d = dist(x, y, t.x, t.y); if (d < bd) { bd = d; best = t; }
+      }
+    }
+    if (best && r * 64 >= bd) break; // ring r+1 cannot hold a closer tree
+  }
+  return best;
+}
 function updateUnit(u, dt) {
   if (u.dead) return;
   u.flash = Math.max(0, u.flash - dt);
@@ -2064,11 +2232,15 @@ function updateUnit(u, dt) {
           if (node.kind === "mine") {
             const take = Math.min(ECON.goldLoad, node.amount); u.carry = take; node.amount -= take;
             burst(node.x, node.y - 10, "#ffd94d", 5);
-            if (node.amount <= 0 && !node.dead) { node.dead = true; deadDirty = true; bumpTopology(); showHint("Шахта исчерпана!"); }
+            if (node.amount <= 0 && !node.dead) { node.dead = true; deadDirty = true; bumpTopology("mineDepleted", dirtyRectForCircle(node.x, node.y, MINE_R, GRID_CLEAR)); showHint("Шахта исчерпана!"); }
           } else {
             u.carry = ECON.lumberLoad; node.loads--;
             burst(node.x, node.y - 18, "#6fae4e", 6);
-            if (node.loads <= 0 && !node.dead && !node.falling) { node.falling = { t: 0, dir: Math.random() < 0.5 ? 1 : -1 }; bumpTopology(); }
+            // T5.7: NO bumpTopology on falling start — a falling tree stays
+            // solid in every check (gridBlocked/pointBlocked test only
+            // !dead), so the grid is unchanged. The bump happens only on
+            // the falling -> dead transition in loop().
+            if (node.loads <= 0 && !node.dead && !node.falling) { node.falling = { t: 0, dir: Math.random() < 0.5 ? 1 : -1 }; }
           }
           const dep = nearestDeposit(u.team, u.x, u.y, node.kind);
           if (!dep) { u.state = "idle"; u.phase = null; u.path = null; break; } // keeps carry+node; idle resumes delivery when a deposit exists
@@ -2235,10 +2407,7 @@ function updateUnit(u, dt) {
       // move/attack/build/stop orders clear autoLumber, so this never
       // overrides a player's intent.
       if (u.type === "peon" && u.autoLumber && !u.carry && elapsed >= (u.nextPathRetry || 0)) {
-        let bt = null, btd = 1e9;
-        for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil)) {
-          const d = dist(u.x, u.y, t.x, t.y); if (d < btd) { btd = d; bt = t; }
-        }
+        const bt = nearestTreeRing(u.x, u.y, u); // T5.8: ring search over treeIndex
         if (bt) { orderGather(u, bt, true); break; }
       }
       // Peons do NOT auto-attack on idle (WC2: they flee when hit); military do.
@@ -2269,6 +2438,7 @@ function updateBuilding(b, dt) {
       }
       if (b.progress >= 1) {
         b.progress = 1; b.underConstruction = false; // keep actual HP: damage taken while building persists
+        invalidateDepositCache(); // T5.8: now a completed deposit candidate
         if (b.builder) { b.builder.state = "idle"; b.builder.buildTarget = null; }
         b.builder = null;
         if (b.team === "blue") { beep(880, .12); beep(1174, .15); showHint(BUILDINGS[b.type].name + " готово!"); }
@@ -2331,7 +2501,7 @@ function updateProjectiles(dt) {
     p.trail = p.trail || []; p.trail.push({ x: p.x, y: p.y - p.arc });
     if (p.trail.length > 6) p.trail.shift();
   }
-  projectiles = projectiles.filter(p => !p.hit);
+  compactInPlace(projectiles, p => !p.hit);
 }
 /* Two-pass pairwise separation. d==0 (exact overlap) gets a deterministic
    direction by ((a.id % 8) + (b.id % 8)) % 8. Buildings are NOT added here:
@@ -2342,9 +2512,30 @@ function updateProjectiles(dt) {
    and never unjams (T2.10). Units without a path split evenly. */
 function separateUnits() {
   const wpDist = u => (u.path && u.path[u.pathIndex] ? dist(u.x, u.y, u.path[u.pathIndex].x, u.path[u.pathIndex].y) : Infinity);
+  // T5.8: 32px buckets, 3x3 neighbours (any pair with d < max radius sum 32
+  // is in the same or an adjacent bucket). The hash is rebuilt for EVERY
+  // unit i from CURRENT positions, not once per pass: pushes earlier in
+  // the pass move units across bucket boundaries, so pass-start buckets
+  // would miss pairs formed by those pushes (or query stale neighbours)
+  // until the next pass/frame. Rebuilding per i keeps candidate lookup
+  // exact at i's turn; candidates stay sorted by index and distances are
+  // recomputed at processing time, as before.
   for (let pass = 0; pass < 2; pass++) {
-    for (let i = 0; i < units.length; i++) for (let j = i + 1; j < units.length; j++) {
-      const a = units[i], b = units[j]; if (a.dead || b.dead) continue;
+    for (let i = 0; i < units.length; i++) { const a = units[i]; if (a.dead) continue;
+      const buckets = new Map();
+      for (let k = 0; k < units.length; k++) { const u = units[k]; if (u.dead) continue;
+        const bk = Math.floor(u.x / 32) + "," + Math.floor(u.y / 32);
+        if (!buckets.has(bk)) buckets.set(bk, []); buckets.get(bk).push(k);
+      }
+      const bx = Math.floor(a.x / 32), by = Math.floor(a.y / 32);
+      const cand = [];
+      for (let dby = -1; dby <= 1; dby++) for (let dbx = -1; dbx <= 1; dbx++) {
+        const bucket = buckets.get((bx + dbx) + "," + (by + dby)); if (!bucket) continue;
+        for (const j of bucket) if (j > i && !units[j].dead) cand.push(j);
+      }
+      cand.sort((p, q) => p - q);
+      for (const j of cand) {
+        const b = units[j]; if (a.dead || b.dead) continue;
       const d = dist(a.x, a.y, b.x, b.y), min = a.radius + b.radius;
       if (d >= min) continue;
       let ux, uy;
@@ -2354,6 +2545,7 @@ function separateUnits() {
       const fa = (da !== Infinity && db !== Infinity && Math.abs(da - db) > 1) ? (da < db ? 0.25 : 0.75) : 0.5;
       a.x += ux * (min - d) * fa; a.y += uy * (min - d) * fa;
       b.x -= ux * (min - d) * (1 - fa); b.y -= uy * (min - d) * (1 - fa);
+      }
     }
   }
 }
@@ -2470,8 +2662,12 @@ function updateAI(dt) {
     for (const m of mines) if (!m.dead && m.amount > 0 && dist(u.x,u.y,m.x,m.y) < bd) { bd=dist(u.x,u.y,m.x,m.y); bestMine=m; }
     // Do not mine if that would leave <= 1 non-miner peon while a reserve is needed.
     if (bestMine && miners < 4 && !(reserveNeeded && (nonMiners - 1) <= 1)) orderGather(u, bestMine, true);
-    else { let bt=null, btd=1e9; for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil) && dist(u.x,u.y,t.x,t.y) < btd) { btd=dist(u.x,u.y,t.x,t.y); bt=t; }
-           if (bt) orderGather(u, bt, true); else if (bestMine) orderGather(u, bestMine, true); }
+    else { const bt = nearestTreeRing(u.x, u.y, u); // T5.8: ring search over treeIndex
+           // No harvestable tree anywhere -> stay idle (pre-Phase-5
+           // behaviour). Do NOT fall back to the mine here: the mine branch
+           // above already decided against mining (cap / reserve), and
+           // re-issuing it would bypass that decision.
+           if (bt) orderGather(u, bt, true); }
   }
   if (ai.trainTimer <= 0) {
     ai.trainTimer = 1.5;
@@ -2869,27 +3065,58 @@ function buildTreeSprites() { // 12 variants: round/tall/wide + pine, each full 
   treeSprites = out; return out;
 }
 function generateWorld() {
+  // T5.1: world generation on the seeded source; runtime randomness (after
+  // this returns) is Math.random again. generateProps installs its own
+  // fresh seeded source on entry and restores this one on exit.
+  const wrng = mulberry32(worldSeed());
+  const prevRnd = activeRnd; activeRnd = wrng;
+  try {
   const makeMine = (x, y, amount) => mines.push({ id:entityId++, kind:"mine", team:null, x, y, amount, maxAmount:amount,
     hp:ECON.mineHp, maxHp:ECON.mineHp, armor:ECON.mineArmor, radius:34, flash:0, dead:false });
   // BAL-8 (§2.7): mine volumes deliberately UNCHANGED — home mines 3000,
-  // contested expansion mines 2000. Do not rebalance here.
-  makeMine(PLAYER_BASE.x+280, PLAYER_BASE.y-110, 3000);
-  makeMine(ENEMY_BASE.x-280, ENEMY_BASE.y-110, 3000);
-  makeMine(1600, 560, 2000); // contested expansion mines (WC2: neutral, take a 2nd Town Hall here)
-  makeMine(1600, 1840, 2000);
+  // contested expansion mines 2000. Do not rebalance here. Order matters:
+  // mines[0]/mines[1] are the home mines (buildGround paths, orderGather).
+  // T5.1: table + jitter — home ±30px, expansion ±60px x / ±40px y; a
+  // jittered spot must stay >=200px from both bases, >=150px from earlier
+  // mines and inside 60..WORLD-60, else fall back to the unjittered spot.
+  const MINE_DEFS = [
+    { base: PLAYER_BASE, dx: 280, dy: -110, amount: 3000, home: true },
+    { base: ENEMY_BASE, dx: -280, dy: -110, amount: 3000, home: true },
+    { x: 1600, y: 560, amount: 2000, home: false }, // contested expansion mines (WC2: neutral, take a 2nd Town Hall here)
+    { x: 1600, y: 1840, amount: 2000, home: false },
+  ];
+  const mineValid = (x, y) => x >= 60 && x <= WORLD_W - 60 && y >= 60 && y <= WORLD_H - 60 &&
+    dist(x, y, PLAYER_BASE.x, PLAYER_BASE.y) >= 200 && dist(x, y, ENEMY_BASE.x, ENEMY_BASE.y) >= 200 &&
+    mines.every(m => dist(x, y, m.x, m.y) >= 150);
+  for (const def of MINE_DEFS) {
+    const bx = def.base ? def.base.x + def.dx : def.x, by = def.base ? def.base.y + def.dy : def.y;
+    let x = def.home ? bx + rand(-30, 30) : bx + rand(-60, 60);
+    let y = def.home ? by + rand(-30, 30) : by + rand(-40, 40);
+    if (!mineValid(x, y)) { x = bx; y = by; } // validation failure: unjittered position
+    makeMine(x, y, def.amount);
+  }
   buildGround([[PLAYER_BASE.x, PLAYER_BASE.y, mines[0].x, mines[0].y], [ENEMY_BASE.x, ENEMY_BASE.y, mines[1].x, mines[1].y]], mines);
   buildTreeSprites();
+  // T5.2: instant buildings of both bases BEFORE trees/decor/props, so the
+  // planting checks below see them. Only the Town Halls are instant (T4.9
+  // symmetry: no instant barracks/tower/farm for either side).
+  spawnBuilding("townHall", "blue", PLAYER_BASE.x, PLAYER_BASE.y, true);
+  spawnBuilding("townHall", "red", ENEMY_BASE.x, ENEMY_BASE.y, true);
   // Forest density (WC3 reference): dense groves with touching canopies and
   // trees hugging the starting bases and mines — the old map had 340 isolated
-  // trees, the nearest one 330+px from the Town Hall. Min spacing 44 keeps
+  // trees, the nearest one 330+px from the Town Hall. Min spacing 48 keeps
   // canopies touching without fusing trunks; approach search in nodeApproach
   // finds a free stand point on any side of a tree in such a grove.
+  // T5.2/WORLD-1: never inside a building rect + 12px pad (same pad as
+  // canPlace); WORLD-5: min spacing 44 -> 48 so gridBlocked (reach 24)
+  // cannot seal a cell between two trees.
   const treeSpot = (x, y) => x >= 60 && x <= WORLD_W - 60 && y >= 60 && y <= WORLD_H - 60 &&
     dist(x, y, PLAYER_BASE.x, PLAYER_BASE.y) >= 200 && dist(x, y, ENEMY_BASE.x, ENEMY_BASE.y) >= 200 &&
-    !mines.some(m => dist(x, y, m.x, m.y) < 105) && !trees.some(t => dist(x, y, t.x, t.y) < 44);
+    !buildings.some(b => x > b.x - b.w/2 - 12 && x < b.x + b.w/2 + 12 && y > b.y - b.h/2 - 12 && y < b.y + b.h/2 + 12) &&
+    !mines.some(m => dist(x, y, m.x, m.y) < 105) && !trees.some(t => dist(x, y, t.x, t.y) < 48);
   const addTree = (x, y, pine = false) => { const loads = randi(ECON.treeLoads[0], ECON.treeLoads[1]);
     trees.push({ id:entityId++, kind:"tree", pine, x, y, loads, maxLoads: loads, dead:false, sway: rand(0, 6.28),
-      size: pine ? rand(.85, 1.3) : rand(.78, 1.28), hue: randi(0, 2), variant: pine ? (Math.random() < .5 ? randi(6, 7) : randi(10, 11)) : (Math.random() < .3 ? randi(8, 9) : randi(0, 5)) }); };
+      size: pine ? rand(.85, 1.3) : rand(.78, 1.28), hue: randi(0, 2), variant: pine ? (activeRnd() < .5 ? randi(6, 7) : randi(10, 11)) : (activeRnd() < .3 ? randi(8, 9) : randi(0, 5)) }); };
   let placed = 0;
   // Starting lumber: rings of trees around both bases and every mine, so the
   // opening peasants walk ~200px, not 340+, and expansions have wood at hand.
@@ -2897,7 +3124,7 @@ function generateWorld() {
     for (let k = 0; k < n; k++) {
       const a = (k / n) * Math.PI * 2 + rand(-.25, .25), r = rand(r0, r1);
       const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
-      if (treeSpot(x, y)) { addTree(x, y, Math.random() < .35); placed++; }
+      if (treeSpot(x, y)) { addTree(x, y, activeRnd() < .35); placed++; }
     }
   };
   plantRing(PLAYER_BASE.x, PLAYER_BASE.y, 200, 290, 18);
@@ -2905,28 +3132,42 @@ function generateWorld() {
   for (const m of mines) plantRing(m.x, m.y, 135, 210, 10);
   // Dense groves: 6-14 trees in a disc, mixed round/tall/pine like the WC3
   // references (canopies overlap, clearings between groves).
-  let guard = 0;
-  while (placed < 820 && guard++ < 40000) {
+  // T5.1: separate guards (60k each) — the old shared guard could starve
+  // the singles loop.
+  let groveGuard = 0;
+  while (placed < 820 && groveGuard++ < 60000) {
     const cx = rand(60, WORLD_W - 60), cy = rand(60, WORLD_H - 60);
     if (dist(cx, cy, PLAYER_BASE.x, PLAYER_BASE.y) < 260 || dist(cx, cy, ENEMY_BASE.x, ENEMY_BASE.y) < 260 ||
         mines.some(m => dist(cx, cy, m.x, m.y) < 140)) continue;
     const R = rand(90, 150), n = randi(6, 14);
-    for (let k = 0; k < n && guard < 40000; k++) {
-      const a = rand(0, Math.PI * 2), r = R * Math.sqrt(Math.random());
+    for (let k = 0; k < n && groveGuard < 60000; k++) {
+      const a = rand(0, Math.PI * 2), r = R * Math.sqrt(activeRnd());
       const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
-      if (treeSpot(x, y)) { addTree(x, y, Math.random() < .35); placed++; guard++; }
+      if (treeSpot(x, y)) { addTree(x, y, activeRnd() < .35); placed++; groveGuard++; }
     }
   }
-  while (placed < 900 && guard++ < 50000) { // scattered singles between groves
+  let singleGuard = 0;
+  while (placed < 900 && singleGuard++ < 60000) { // scattered singles between groves
     const x = rand(60, WORLD_W - 60), y = rand(60, WORLD_H - 60);
-    if (treeSpot(x, y)) { addTree(x, y, Math.random() < .3); placed++; }
+    if (treeSpot(x, y)) { addTree(x, y, activeRnd() < .3); placed++; }
   }
+  if (placed < 900) { // T5.1 fallback: deterministic grid scan, step 44,
+    console.warn('[world] trees', placed, '< 900'); // alternating 22px row offset
+    let row = 0;
+    for (let gy = 60; gy <= WORLD_H - 60 && placed < 900; gy += 44, row++) {
+      for (let gx = 60 + (row % 2 ? 22 : 0); gx <= WORLD_W - 60 && placed < 900; gx += 44)
+        if (treeSpot(gx, gy)) { addTree(gx, gy, activeRnd() < .3); placed++; }
+    }
+    if (placed < 900) console.error('[world] trees', placed, '< 900 after fallback grid scan');
+  }
+  console.log('[world] trees', placed); // always log the final count
   // Decorative undergrowth: shrubs only. Pines used to be drawn here as
   // visual-only decor, but players clicked them expecting to chop them —
   // every pine is now a real harvestable entry in trees[] (see above).
   decor = [];
   const decorSpot = (x, y) => x > 40 && x < WORLD_W - 40 && y > 40 && y < WORLD_H - 40 &&
     dist(x, y, PLAYER_BASE.x, PLAYER_BASE.y) >= 300 && dist(x, y, ENEMY_BASE.x, ENEMY_BASE.y) >= 300 &&
+    !buildings.some(b => x > b.x - b.w/2 - 12 && x < b.x + b.w/2 + 12 && y > b.y - b.h/2 - 12 && y < b.y + b.h/2 + 12) &&
     !mines.some(m => dist(x, y, m.x, m.y) < 110) && !trees.some(t => dist(x, y, t.x, t.y) < 38) &&
     !decor.some(d => dist(x, y, d.x, d.y) < 24);
   const addDecor = (x, y) => decor.push({ x, y, kind: "shrub", size: rand(.7, 1.25), sway: rand(0, 6.28), hue: randi(0, 2) });
@@ -2935,8 +3176,7 @@ function generateWorld() {
     for (let k = 0; k < randi(4, 8); k++) { const x = cx + rand(-95, 95), y = cy + rand(-80, 80); if (decorSpot(x, y)) addDecor(x, y); }
   }
   for (let i = 0; i < 90; i++) { const x = rand(40, WORLD_W - 40), y = rand(40, WORLD_H - 40); if (decorSpot(x, y)) addDecor(x, y); }
-  // Player base
-  spawnBuilding("townHall", "blue", PLAYER_BASE.x, PLAYER_BASE.y, true);
+  // Player base (Town Hall already spawned above, before trees/decor — T5.2)
   const peons = [];
   for (let i=0;i<6;i++) peons.push(spawnUnit("peon", "blue", PLAYER_BASE.x + rand(-90,90), PLAYER_BASE.y + 130 + rand(-20,30)));
   // Opening economy: 3 to gold, 2 to the nearest trees, 1 stays idle as a builder.
@@ -2947,7 +3187,7 @@ function generateWorld() {
   // instant; 6 peons (3 gold, 2 lumber, 1 idle), same 500/200 resources and
   // foodCap 10. No instant barracks/tower/farm: the AI compensates by logic
   // (first barracks from the first train tick), not by a head start.
-  spawnBuilding("townHall", "red", ENEMY_BASE.x, ENEMY_BASE.y, true);
+  // (Red Town Hall already spawned above, before trees/decor — T5.2.)
   const redPeons = [];
   for (let i=0;i<6;i++) redPeons.push(spawnUnit("peon", "red", ENEMY_BASE.x + rand(-90,90), ENEMY_BASE.y + 130 + rand(-20,30)));
   redPeons.slice(0,3).forEach(p => orderGather(p, mines[1], true));
@@ -2955,9 +3195,19 @@ function generateWorld() {
   redPeons.slice(3,5).forEach((p,i) => orderGather(p, redNearTrees[i] || trees[0], true));
   generateProps();
   updateFog();
+  } finally { activeRnd = prevRnd; } // restore Math.random for runtime
 }
-const PROP_R = { barrel: 9, crate: 10, cart: 13 }; // solid circle radii (T2.11); flag/torch/decor stay passable
+// T5.2/WORLD-6: per-type check radii. Barrel/crate/cart are solid (r is the
+// collision radius); torch/flag use r only for placement clearance and stay
+// passable.
+const PROP_R = { barrel: 10, crate: 10, cart: 18, torch: 6, flag: 6 };
+const PROP_SOLID = { barrel: true, crate: true, cart: true };
 function generateProps() { // set dressing: solid rocks/barrels/crates/carts + segment-solid fences + passable decor
+  // T5.1: fresh seeded source for props (independent of the tree sequence),
+  // restored on exit.
+  const wrng = mulberry32(worldSeed());
+  const prevRnd = activeRnd; activeRnd = wrng;
+  try {
   props = [];
   const inBuilding = (x, y, pad) => buildings.some(b => x > b.x - b.w/2 - pad && x < b.x + b.w/2 + pad && y > b.y - b.h/2 - pad && y < b.y + b.h/2 + pad);
   // clearSpot(x, y, r): the pad scales with the prop radius — 14px wall gap
@@ -2980,16 +3230,28 @@ function generateProps() { // set dressing: solid rocks/barrels/crates/carts + s
                                           : dist(cx, cy, p.x, p.y) < 20 + r);
     const attempts = [[0, 0], [12, 0], [-12, 0], [0, 12], [0, -12], [24, 0], [-24, 0], [0, 24], [0, -24]];
     for (const [dx, dy] of attempts) if (ok(x + dx, y + dy)) {
-      props.push({ kind, x: x + dx, y: y + dy, team, phase: rand(0, 6.28), ...(r ? { solid: true, r } : {}) });
+      // Only barrel/crate/cart are solid; torch/flag keep r for clearance only.
+      props.push({ kind, x: x + dx, y: y + dy, team, phase: rand(0, 6.28), ...(PROP_SOLID[kind] ? { solid: true, r } : {}) });
       return;
     }
     console.warn("generateProps: skipping fixed prop", kind, "at", x, y, "- no free spot within +-24px");
   };
-  // Fixed fence: segment must keep 14px from every building rect and 30px
-  // from tree trunks; same +-12/+-24 ring shift, up to 8 attempts.
+  // Fence vs trees: sample the segment every 16px; every sample must keep
+  // >=8px clearance beyond the trunk radius (TREE_R + 8) from every tree.
+  // (Stricter than the previous analytic TREE_R + FENCE_HW check.)
+  const fenceTreeFree = (x1, y1, x2, y2) => {
+    const steps = Math.max(1, Math.ceil(dist(x1, y1, x2, y2) / 16));
+    for (let i = 0; i <= steps; i++) {
+      const px = x1 + (x2 - x1) * i / steps, py = y1 + (y2 - y1) * i / steps;
+      for (const t of trees) if (dist(px, py, t.x, t.y) < TREE_R + 8) return false;
+    }
+    return true;
+  };
+  // Fixed fence: segment must keep 14px from every building rect; same
+  // +-12/+-24 ring shift, up to 8 shifts, then skip with a warning.
   const addFixedFence = (x1, y1, x2, y2, team) => {
     const ok = (dx, dy) => !buildings.some(b => segRectDist(x1 + dx, y1 + dy, x2 + dx, y2 + dy, b) < 14) &&
-      !trees.some(t => segPointDist(t.x, t.y, x1 + dx, y1 + dy, x2 + dx, y2 + dy) < TREE_R + FENCE_HW);
+      fenceTreeFree(x1 + dx, y1 + dy, x2 + dx, y2 + dy);
     const attempts = [[0, 0], [12, 0], [-12, 0], [0, 12], [0, -12], [24, 0], [-24, 0], [0, 24], [0, -24]];
     for (const [dx, dy] of attempts) if (ok(dx, dy)) {
       props.push({ kind: "fence", x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, team }); return;
@@ -3008,7 +3270,7 @@ function generateProps() { // set dressing: solid rocks/barrels/crates/carts + s
   const farm = buildings.find(b => b.type === "farm" && b.team === "red");
   if (farm) { const m = 10; // farm fences hug the farm rect: segment check, no shift (they define its field)
     const fenceOK = (x1, y1, x2, y2) => !buildings.some(b => b !== farm && segRectDist(x1, y1, x2, y2, b) < 14) &&
-      !trees.some(t => segPointDist(t.x, t.y, x1, y1, x2, y2) < TREE_R + FENCE_HW);
+      fenceTreeFree(x1, y1, x2, y2);
     const addFarmFence = (x1, y1, x2, y2) => {
       if (fenceOK(x1, y1, x2, y2)) props.push({ kind: "fence", x1, y1, x2, y2, team: "red" });
       else console.warn("generateProps: skipping farm fence", x1, y1, x2, y2, "- blocked by building/tree");
@@ -3026,8 +3288,35 @@ function generateProps() { // set dressing: solid rocks/barrels/crates/carts + s
     if (clearSpot(x, y, r)) { props.push({ kind: "rock", x, y, solid: true, r, seed: rand(0, 6.28), phase: rand(0, 6.28) }); placed++; }
   }
   buildPropIndex(); // T2.8: props bucket built once here; props are never removed
-  bumpTopology(); // T2.4: solid props must be visible to the A* grid, not only to pointBlocked/segmentFree
+  // T5.7: dirty rects of every solid prop (rocks / stones first-class, plus
+  // barrels/crates/carts and fence bboxes) — solid props must be visible to
+  // the A* grid, not only to pointBlocked/segmentFree. The first rebuild is
+  // still full (blockedGrid is null at init), but later bumps stay narrow.
+  const propDirty = [];
+  for (const p of props) {
+    if (p.kind === "fence") propDirty.push(worldRectToCells(Math.min(p.x1, p.x2) - FENCE_HW - GRID_CLEAR, Math.min(p.y1, p.y2) - FENCE_HW - GRID_CLEAR, Math.max(p.x1, p.x2) + FENCE_HW + GRID_CLEAR, Math.max(p.y1, p.y2) + FENCE_HW + GRID_CLEAR));
+    else if (p.solid) propDirty.push(dirtyRectForCircle(p.x, p.y, p.r, GRID_CLEAR));
+  }
+  for (const r of propDirty) bumpTopology("generateProps", r);
+  if (!propDirty.length) bumpTopology("generateProps", null);
+  } finally { activeRnd = prevRnd; } // restore the caller's source
 }
+/* Read-only world digest (T5.1): FNV-1a hash over the sorted serialisations
+   of trees (x, y, loads, variant, pine), mines (x, y, amount) and props.
+   Identical seed -> identical digest; different seed -> different digest. */
+window.__worldDigest = function () {
+  const parts = [];
+  for (const t of trees) parts.push("t:" + t.x + "," + t.y + "," + t.loads + "," + t.variant + "," + (t.pine ? 1 : 0));
+  for (const m of mines) parts.push("m:" + m.x + "," + m.y + "," + m.amount);
+  for (const p of props) parts.push(p.kind === "fence"
+    ? "f:" + p.x1 + "," + p.y1 + "," + p.x2 + "," + p.y2 + "," + (p.team || "")
+    : "p:" + p.kind + "," + p.x + "," + p.y + "," + (p.team || "") + "," + (p.r ?? ""));
+  parts.sort();
+  let h = 0x811c9dc5;
+  const s = parts.join("|");
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, "0");
+};
 
 /* Fog of war, rebuilt at 5 Hz from blue sight. fogExplored is cumulative
    (never cleared) and fogVisible is cleared every updateFog. Each mask feeds
@@ -3055,34 +3344,130 @@ function buildFogLayer(g, mask, alpha) {
   g.filter = "blur(2px)"; g.drawImage(mask, 0, 0); g.filter = "none";
   g.globalCompositeOperation = "source-over";
 }
+/* T5.6 A/B flag: blur(2px) on the EXPLORED layer only. The visible layer
+   always keeps its blur (buildFogLayer). Removing the explored blur is the
+   one intentionally non-pixel-equivalent fog change; set true to restore. */
+const FOG_BLUR_EXPLORED = false;
+/* T5.6 fog timings: ring buffers (last 200 calls) per section, exposed as
+   window.__fogStats with avg/p95, printed every 100 calls. */
+let lastFogBbox = null; // [x0,y0,x1,y1] fog px of the previous updateFog stamps
+const FOG_STAT_N = 200;
+const fogStatBufs = { stamp: [], patch: [], layers: [], total: [] };
+let fogStatCalls = 0;
+function fogStatSummary(buf) {
+  if (!buf.length) return { avg: 0, p95: 0, last: 0, n: 0 };
+  const sorted = [...buf].sort((a, b) => a - b);
+  const avg = buf.reduce((s, v) => s + v, 0) / buf.length;
+  return { avg, p95: sorted[Math.min(sorted.length - 1, Math.floor(0.95 * sorted.length))], last: buf[buf.length - 1], n: buf.length };
+}
+function fogStatPush(key, ms) {
+  const buf = fogStatBufs[key]; buf.push(ms); if (buf.length > FOG_STAT_N) buf.shift();
+}
 function updateFog() {
   ensureFog();
+  const t0 = performance.now();
   fogVisibleCtx.clearRect(0, 0, FOG_W, FOG_H); // current visibility only; fogExplored is never cleared
   const sources = [];
   for (const u of units) if (u.team === "blue" && !u.dead) sources.push({ x: u.x, y: u.y, r: u.sight });
   for (const b of buildings) if (b.team === "blue" && !b.dead && !b.underConstruction) sources.push({ x: b.x, y: b.y, r: 260 });
+  // Union bbox (fog px, 1-cell margin) of all fogExplored stamps below.
+  let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
   for (const s of sources) {
+    const fx = s.x / 4, fy = s.y / 4, fr = s.r / 4;
+    bx0 = Math.min(bx0, Math.floor(fx - fr) - 1); by0 = Math.min(by0, Math.floor(fy - fr) - 1);
+    bx1 = Math.max(bx1, Math.floor(fx + fr) + 1); by1 = Math.max(by1, Math.floor(fy + fr) + 1);
     stampFog(fogExploredCtx, s.x, s.y, s.r, [[0, 1], [.5, .85], [.85, .35], [1, 0]]);
     stampFog(fogVisibleCtx, s.x, s.y, s.r, [[0, 1], [.45, .9], [.8, .4], [1, 0]]);
   }
-  const pix = fogExploredCtx.getImageData(0, 0, FOG_W, FOG_H).data; // explored cores (>50% alpha) for hiding unseen buildings
-  for (let i = 0; i < exploredGrid.length; i++) exploredGrid[i] = pix[i * 4 + 3] > 128 ? 1 : 0;
+  const t1 = performance.now();
+  // T5.6 bbox patch: read only the union sub-rectangle and patch those cells
+  // with the identical >128 threshold. Cells outside the union cannot have
+  // changed (fogExplored is cumulative and stamps are the only writes), so
+  // exploredGrid is identical to a full pass. Union > 50% of the grid
+  // (first frames / many spread units) -> full pass.
+  let patchedCells = 0;
+  if (sources.length && (bx1 - bx0 + 1) * (by1 - by0 + 1) <= FOG_W * FOG_H / 2) {
+    bx0 = Math.max(0, bx0); by0 = Math.max(0, by0); bx1 = Math.min(FOG_W - 1, bx1); by1 = Math.min(FOG_H - 1, by1);
+    const sw = bx1 - bx0 + 1, sh = by1 - by0 + 1;
+    const pix = fogExploredCtx.getImageData(bx0, by0, sw, sh).data;
+    for (let gy = by0; gy <= by1; gy++) {
+      const row = (gy - by0) * sw * 4;
+      for (let gx = bx0; gx <= bx1; gx++) {
+        exploredGrid[gy * FOG_W + gx] = pix[row + (gx - bx0) * 4 + 3] > 128 ? 1 : 0; patchedCells++;
+      }
+    }
+  } else if (sources.length) {
+    const pix = fogExploredCtx.getImageData(0, 0, FOG_W, FOG_H).data; // explored cores (>50% alpha) for hiding unseen buildings
+    for (let i = 0; i < exploredGrid.length; i++) { exploredGrid[i] = pix[i * 4 + 3] > 128 ? 1 : 0; patchedCells++; }
+  }
+  // No sources: fogExplored is unchanged, so exploredGrid already matches.
+  const t2 = performance.now();
   // Explored layer: .38 "smoke" only where ever seen (fogExplored) and not
   // currently visible (cut by fogVisible). source-in keeps the explored shape.
+  // T5.6 bbox patch: only the union of the current and previous stamp
+  // bboxes can change (fogExplored is cumulative, fogVisible is zero outside
+  // its stamps), so clear/fill/source-in/destination-out run on that
+  // sub-rectangle only - pixel-identical to a full rebuild when the blur
+  // flag is off (a +3px halo is added when FOG_BLUR_EXPLORED is on).
+  const prevFogBbox = lastFogBbox; // previous stamps, for old+new layer merges
+  let lbx0 = 0, lby0 = 0, lbx1 = FOG_W - 1, lby1 = FOG_H - 1; // full on first call
+  if (prevFogBbox) {
+    lbx0 = prevFogBbox[0]; lby0 = prevFogBbox[1]; lbx1 = prevFogBbox[2]; lby1 = prevFogBbox[3];
+    if (sources.length) {
+      lbx0 = Math.min(lbx0, Math.max(0, bx0)); lby0 = Math.min(lby0, Math.max(0, by0));
+      lbx1 = Math.max(lbx1, Math.min(FOG_W - 1, bx1)); lby1 = Math.max(lby1, Math.min(FOG_H - 1, by1));
+    }
+  }
+  if (sources.length && (bx1 - bx0 + 1) * (by1 - by0 + 1) > FOG_W * FOG_H / 2) { lbx0 = 0; lby0 = 0; lbx1 = FOG_W - 1; lby1 = FOG_H - 1; }
+  const halo = FOG_BLUR_EXPLORED ? 3 : 0;
+  lbx0 = Math.max(0, lbx0 - halo); lby0 = Math.max(0, lby0 - halo);
+  lbx1 = Math.min(FOG_W - 1, lbx1 + halo); lby1 = Math.min(FOG_H - 1, lby1 + halo);
+  const lsw = lbx1 - lbx0 + 1, lsh = lby1 - lby0 + 1;
   fogExploredCanvasCtx.globalCompositeOperation = "source-over";
-  fogExploredCanvasCtx.clearRect(0, 0, FOG_W, FOG_H);
-  fogExploredCanvasCtx.fillStyle = "rgba(6,12,4,.38)"; fogExploredCanvasCtx.fillRect(0, 0, FOG_W, FOG_H);
+  fogExploredCanvasCtx.clearRect(lbx0, lby0, lsw, lsh);
+  fogExploredCanvasCtx.fillStyle = "rgba(6,12,4,.38)"; fogExploredCanvasCtx.fillRect(lbx0, lby0, lsw, lsh);
   fogExploredCanvasCtx.globalCompositeOperation = "source-in";
-  fogExploredCanvasCtx.filter = "blur(2px)"; fogExploredCanvasCtx.drawImage(fogExplored, 0, 0); fogExploredCanvasCtx.filter = "none"; // updateFog ~3.3 ms regardless of blur (mask rebuild dominates); FPS stays 60
+  if (FOG_BLUR_EXPLORED) fogExploredCanvasCtx.filter = "blur(2px)";
+  fogExploredCanvasCtx.drawImage(fogExplored, lbx0, lby0, lsw, lsh, lbx0, lby0, lsw, lsh);
+  if (FOG_BLUR_EXPLORED) fogExploredCanvasCtx.filter = "none";
   fogExploredCanvasCtx.globalCompositeOperation = "destination-out";
-  fogExploredCanvasCtx.drawImage(fogVisible, 0, 0);
+  fogExploredCanvasCtx.drawImage(fogVisible, lbx0, lby0, lsw, lsh, lbx0, lby0, lsw, lsh);
   fogExploredCanvasCtx.globalCompositeOperation = "source-over";
-  buildFogLayer(fogVisibleCanvasCtx, fogVisible, .78);
+  // Visible layer, bbox-patched like the explored layer: refill .78 only in
+  // the union of current + previous stamp bboxes (expanded 4px for the
+  // blur halo), then cut by fogVisible (blurred) and fogExplored there.
+  // Outside that union fogVisible is zero and fogExplored is unchanged, so
+  // the previous layer already holds the correct result.
+  let vbx0 = 0, vby0 = 0, vbx1 = FOG_W - 1, vby1 = FOG_H - 1; // full on first call
+  if (prevFogBbox) {
+    vbx0 = prevFogBbox[0]; vby0 = prevFogBbox[1]; vbx1 = prevFogBbox[2]; vby1 = prevFogBbox[3];
+    if (sources.length) {
+      vbx0 = Math.min(vbx0, Math.max(0, bx0)); vby0 = Math.min(vby0, Math.max(0, by0));
+      vbx1 = Math.max(vbx1, Math.min(FOG_W - 1, bx1)); vby1 = Math.max(vby1, Math.min(FOG_H - 1, by1));
+    }
+  }
+  if (sources.length && (bx1 - bx0 + 1) * (by1 - by0 + 1) > FOG_W * FOG_H / 2) { vbx0 = 0; vby0 = 0; vbx1 = FOG_W - 1; vby1 = FOG_H - 1; }
+  vbx0 = Math.max(0, vbx0 - 4); vby0 = Math.max(0, vby0 - 4);
+  vbx1 = Math.min(FOG_W - 1, vbx1 + 4); vby1 = Math.min(FOG_H - 1, vby1 + 4);
+  const vsw = vbx1 - vbx0 + 1, vsh = vby1 - vby0 + 1;
+  fogVisibleCanvasCtx.globalCompositeOperation = "source-over";
+  fogVisibleCanvasCtx.clearRect(vbx0, vby0, vsw, vsh);
+  fogVisibleCanvasCtx.fillStyle = "rgba(6,12,4,.78)"; fogVisibleCanvasCtx.fillRect(vbx0, vby0, vsw, vsh);
+  fogVisibleCanvasCtx.globalCompositeOperation = "destination-out";
+  fogVisibleCanvasCtx.filter = "blur(2px)"; fogVisibleCanvasCtx.drawImage(fogVisible, vbx0, vby0, vsw, vsh, vbx0, vby0, vsw, vsh); fogVisibleCanvasCtx.filter = "none";
   // Visible layer must not re-darken already-explored cells: cut explored area
   // out of it too, so explored-but-not-visible shows only the .38 "smoke" layer.
-  fogVisibleCanvasCtx.globalCompositeOperation = "destination-out";
-  fogVisibleCanvasCtx.drawImage(fogExplored, 0, 0);
+  fogVisibleCanvasCtx.drawImage(fogExplored, vbx0, vby0, vsw, vsh, vbx0, vby0, vsw, vsh);
   fogVisibleCanvasCtx.globalCompositeOperation = "source-over";
+  lastFogBbox = sources.length ? [Math.max(0, bx0), Math.max(0, by0), Math.min(FOG_W - 1, bx1), Math.min(FOG_H - 1, by1)] : prevFogBbox;
+  const t3 = performance.now();
+  fogStatPush("stamp", t1 - t0); fogStatPush("patch", t2 - t1); fogStatPush("layers", t3 - t2);
+  fogStatPush("total", t3 - t0);
+  fogStatCalls++;
+  window.__fogStats = { calls: fogStatCalls, patchedCells, stamp: fogStatSummary(fogStatBufs.stamp),
+    patch: fogStatSummary(fogStatBufs.patch), layers: fogStatSummary(fogStatBufs.layers),
+    total: fogStatSummary(fogStatBufs.total) };
+  if (fogStatCalls % 100 === 0) console.log('[fog] calls', fogStatCalls, 'stamp avg', fogStatSummary(fogStatBufs.stamp).avg.toFixed(2), 'patch avg', fogStatSummary(fogStatBufs.patch).avg.toFixed(2), 'p95', fogStatSummary(fogStatBufs.patch).p95.toFixed(2), 'layers avg', fogStatSummary(fogStatBufs.layers).avg.toFixed(2), 'total avg', window.__fogStats.total.avg.toFixed(2));
 }
 function drawProp(p) {
   if (p.kind === "fence") { // posts + two rails along x1,y1 -> x2,y2
@@ -3749,13 +4134,27 @@ function render() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   ctx.fillStyle = "#3d5a28"; ctx.fillRect(0, 0, W, H);
   ctx.setTransform(DPR*cam.zoom, 0, 0, DPR*cam.zoom, -cam.x*DPR*cam.zoom, -cam.y*DPR*cam.zoom);
+  // T5.5 viewport culling: visible world rect. Every drawable below is
+  // tested by OBJECT BBOX (never by centre) before drawables.push, so
+  // canopies / roofs hanging ~100px above their anchor still render at
+  // viewport edges. Margins are supersets of the actual sprite extents
+  // (tree sprite 96x88 at -48,-78; building bake SIDE 24 / TOP 72 / BOTTOM
+  // 16 + DEPTH 16; mine sprite 100x80 at -50,-40; units: head VIS_HEAD *
+  // VIS_SCALE + 8 for the HP bar, per-type x margins below (knight lance /
+  // cleaver ~58px scaled, footman sword ~40px scaled, others <= ~37px)
+  // and +12 bottom for the team ring / ground shadow (~+10px for a knight)),
+  // so culling is pixel-equivalent. groundCanvas stays a full
+  // draw (its clip already limits rasterisation); minimap is not culled.
+  const view = { x: cam.x, y: cam.y, w: W / cam.zoom, h: H / cam.zoom };
+  const viewX1 = view.x + view.w, viewY1 = view.y + view.h;
+  const inView = (x0, y0, x1, y1) => x1 >= view.x && x0 <= viewX1 && y1 >= view.y && y0 <= viewY1;
   if (groundCanvas) ctx.drawImage(groundCanvas, 0, 0);
-  for (const m of mines) if (!m.dead && isExplored(m.x, m.y)) drawMine(m);
+  for (const m of mines) if (!m.dead && isExplored(m.x, m.y) && inView(m.x - 50, m.y - 40, m.x + 50, m.y + 40)) drawMine(m);
   // Trees/decor are merged into the single depth-sorted pass below (not
   // drawn first): a unit north of a trunk (smaller y) must slip behind the
   // canopy, otherwise every unit always renders on top of the foliage and
   // looks like it is standing inside the tree.
-  for (const s of stumps) if (isExplored(s.x, s.y)) { // felled tree: ring + short trunk, fades over 25s
+  for (const s of stumps) if (isExplored(s.x, s.y) && inView(s.x - 12, s.y - 6, s.x + 12, s.y + 8)) { // felled tree: ring + short trunk, fades over 25s
     ctx.globalAlpha = clamp(s.life / 25, 0, 1);
     ctx.fillStyle = "rgba(0,0,0,.25)"; ctx.beginPath(); ctx.ellipse(s.x, s.y+3, 11, 4, 0, 0, Math.PI*2); ctx.fill();
     ctx.fillStyle = "#6b4423"; ctx.fillRect(s.x-4, s.y-5, 8, 8);
@@ -3763,12 +4162,38 @@ function render() {
   }
   ctx.globalAlpha = 1;
   const drawables = [];
-  for (const d of decor) if (isExplored(d.x, d.y)) drawables.push({ y: d.y, draw: () => drawDecor(d) });
-  for (const t of trees) if (!t.dead && isExplored(t.x, t.y)) drawables.push({ y: t.y, draw: () => drawTree(t) });
-  for (const b of buildings) if (!b.dead && (b.team === "blue" || rectExplored(b.x - b.w/2, b.y - b.h/2, b.x + b.w/2, b.y + b.h/2))) drawables.push({ y:b.y + b.h/2, draw:()=>drawBuilding(b) });
+  for (const d of decor) { const s = d.size || 1;
+    if (isExplored(d.x, d.y) && inView(d.x - 32 * s, d.y - 40 * s, d.x + 32 * s, d.y + 8 * s)) drawables.push({ y: d.y, draw: () => drawDecor(d) }); }
+  for (const t of trees) { const s = t.size || 1;
+    // Tree: sprite 96x88 at (-48,-78)*s, shadow to +13*s; plan margins
+    // x +/-64*s, y -102*s .. +8*s widened to +16*s for the shadow bottom.
+    // A falling tree rotates up to 1.2 rad about its anchor, swinging
+    // sprite corners (up to ~92*s px from the anchor) sideways and down
+    // far outside the unrotated box, so cull it by the bounding circle
+    // during the fall instead. Transient (1.2s), so the wider box is cheap.
+    const treeBox = t.falling
+      ? [t.x - 96 * s, t.y - 96 * s, t.x + 96 * s, t.y + 96 * s]
+      : [t.x - 64 * s, t.y - 102 * s, t.x + 64 * s, t.y + 16 * s];
+    if (!t.dead && isExplored(t.x, t.y) && inView(treeBox[0], treeBox[1], treeBox[2], treeBox[3])) drawables.push({ y: t.y, draw: () => drawTree(t) }); }
+  for (const b of buildings) {
+    // Building: bake SIDE 24 + DEPTH_X 16 sideways, TOP 72 up, BOTTOM 16 down.
+    if (!b.dead && (b.team === "blue" || rectExplored(b.x - b.w/2, b.y - b.h/2, b.x + b.w/2, b.y + b.h/2)) &&
+        inView(b.x - (b.w/2 + 24 + 16), b.y - (b.h/2 + 72), b.x + (b.w/2 + 24 + 16), b.y + (b.h/2 + 16))) drawables.push({ y:b.y + b.h/2, draw:()=>drawBuilding(b) }); }
   for (const p of props) { const px = p.kind === "fence" ? (p.x1 + p.x2) / 2 : p.x, py = p.kind === "fence" ? (p.y1 + p.y2) / 2 : p.y;
-    if (exploredGrid[Math.floor(py / 4) * FOG_W + Math.floor(px / 4)]) drawables.push({ y: py, draw: () => drawProp(p) }); }
-  for (const u of units) if (!u.dead && (u.team==="blue" || isVisible(u))) drawables.push({ y:u.y, draw:()=>drawUnit(u) });
+    // Fence: segment bbox expanded by its 6px post/rail extent (+8 safe).
+    // Point props: +/-28 (flag pole -34 / torch glow 27, so y -36..+8).
+    const propBox = p.kind === "fence"
+      ? [Math.min(p.x1, p.x2) - 8, Math.min(p.y1, p.y2) - 8, Math.max(p.x1, p.x2) + 8, Math.max(p.y1, p.y2) + 8]
+      : [p.x - 28, p.y - 36, p.x + 28, p.y + 8];
+    if (exploredGrid[Math.floor(py / 4) * FOG_W + Math.floor(px / 4)] && inView(propBox[0], propBox[1], propBox[2], propBox[3])) drawables.push({ y: py, draw: () => drawProp(p) }); }
+  // Unit x margin is per-type: the knight's lance/cleaver reaches ~58px
+  // (and ~64px with swing/stroke headroom) from the anchor, the footman's
+  // sword ~40px, the other types <= ~37px; the old uniform +/-26 clipped
+  // all of them at viewport edges. Bottom +12 covers the team ring and
+  // ground shadow (~+10px for a knight), not just the feet at y+1.
+  for (const u of units) { const ux = u.type === "knight" ? 68 : 42;
+    if (!u.dead && (u.team==="blue" || isVisible(u)) &&
+        inView(u.x - ux, u.y - (VIS_HEAD[u.type] * VIS_SCALE[u.type] + 8), u.x + ux, u.y + 12)) drawables.push({ y:u.y, draw:()=>drawUnit(u) }); }
   drawables.sort((a,b)=>a.y-b.y).forEach(d=>d.draw());
   for (const p of projectiles) {
     if (isPointVisible(p.x, p.y)) {
@@ -3784,8 +4209,17 @@ function render() {
     ctx.fillStyle = "#ffd94d"; ctx.beginPath(); ctx.arc(p.x, hy, 2, 0, Math.PI*2); ctx.fill();
     }
   }
-  if (fogExploredCanvas) ctx.drawImage(fogExploredCanvas, 0, 0, WORLD_W, WORLD_H); // explored layer first (drawn after units)
-  if (fogVisibleCanvas) ctx.drawImage(fogVisibleCanvas, 0, 0, WORLD_W, WORLD_H); // current-visibility layer second
+  // T5.5 fog tiling: draw only the source sub-rectangle under the viewport
+  // (fog px = world px / 4, dest = source * 4), clamped to the fog canvas.
+  // Same 4x scale as the previous full-canvas draw -> pixel-equivalent.
+  const drawFogLayer = (layer) => {
+    if (!layer) return;
+    const sx0 = clamp(view.x / 4, 0, FOG_W), sy0 = clamp(view.y / 4, 0, FOG_H);
+    const sx1 = clamp((view.x + view.w) / 4, 0, FOG_W), sy1 = clamp((view.y + view.h) / 4, 0, FOG_H);
+    if (sx1 > sx0 && sy1 > sy0) ctx.drawImage(layer, sx0, sy0, sx1 - sx0, sy1 - sy0, sx0 * 4, sy0 * 4, (sx1 - sx0) * 4, (sy1 - sy0) * 4);
+  };
+  drawFogLayer(fogExploredCanvas); // explored layer first (drawn after units)
+  drawFogLayer(fogVisibleCanvas); // current-visibility layer second
   for (const pt of particles) {
     if (isPointVisible(pt.x, pt.y)) {
     ctx.globalAlpha = clamp(pt.life/pt.max, 0, 1); ctx.fillStyle = pt.color;
@@ -4147,7 +4581,7 @@ function handleCommand(action) {
       res("blue").lumber += Math.floor((d.lumber || 0) * ratio);
       if (b.builder) { const bu = b.builder; clearOrderState(bu); bu.state = "idle"; }
       buildings = buildings.filter(x => x !== b);
-      bumpTopology(); selected = [];
+      bumpTopology("cancelBuild", dirtyRectForBuilding(b)); invalidateDepositCache(); selected = [];
     }
     return;
   }
@@ -4372,6 +4806,19 @@ function updateCamera(dt) { // arrows + edge-scroll only (WASD are commands)
   clampCamera();
 }
 
+/* In-place two-pointer compaction (T5.3): no allocations, order preserved,
+   the array keeps its identity. The main entity arrays run only under the
+   deadDirty trigger (a full O(n) pass per frame would cost more than the
+   death frames it saves); particles/floaters/stumps/projectiles compact
+   after their own update, as before. */
+function compactInPlace(arr, keep) {
+  let w = 0;
+  for (let r = 0; r < arr.length; r++) if (keep(arr[r])) arr[w++] = arr[r];
+  arr.length = w;
+  return arr;
+}
+function compactDead(arr) { return compactInPlace(arr, e => !e.dead); }
+
 /* ============================== MAIN LOOP ============================== */
 let lastTime = 0, hudTimer = 0;
 function loop(ts) {
@@ -4381,22 +4828,25 @@ function loop(ts) {
   if (gameRunning && !paused && !gameOver) {
     elapsed += dt;
     updateCamera(dt);
+    buildUnitHash(); // T5.8: once per frame, before updateUnit (16px query margin covers movement)
     for (const u of [...units]) updateUnit(u, dt);
     for (const b of [...buildings]) updateBuilding(b, dt);
     updateProjectiles(dt);
-    // TECH-17: compact dead entities once, only when something died, and
-    // BEFORE separation/resolve so dead units never enter them. Particles
-    // and floaters keep their own filters after their update below.
+    // T5.3/TECH-17: compact dead entities in place, only when something
+    // died, and BEFORE separation/resolve so dead units never enter them.
+    // [...units]/[...buildings] snapshots above stay: they shield iteration
+    // from spawns during updateBuilding. Particles/floaters/stumps compact
+    // in place after their update below.
     if (deadDirty) {
       deadDirty = false;
       // Repairer death takes the same detach path as an order interruption
       // (proportional refund) before the dead unit is compacted away.
       for (const u of units) if (u.dead && u.repairPaid) detachRepair(u);
-      units = units.filter(u => !u.dead);
-      buildings = buildings.filter(b => !b.dead);
-      trees = trees.filter(t => !t.dead);
-      mines = mines.filter(m => !m.dead);
-      selected = selected.filter(e => !e.dead);
+      compactDead(units);
+      compactDead(buildings);
+      compactDead(trees);
+      compactDead(mines);
+      compactDead(selected);
       for (const b of buildings) if (b.builder && (b.builder.dead || !units.includes(b.builder))) b.builder = null; // no dangling builder refs
     }
     separateUnits();
@@ -4405,16 +4855,17 @@ function loop(ts) {
       if (!u.dead && u.path && u.pathIndex < u.path.length && Math.random() < dt * 2.5)
         particles.push({ x: u.x + rand(-4, 4), y: u.y + rand(-1, 2), vx: rand(-8, 8), vy: rand(-12, -5), life: .45, max: .45, color: "rgba(196,176,124,.55)", size: rand(2, 3.5), grav: -8 });
     for (const p of particles) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += (p.grav ?? 160) * dt; }
-    particles = particles.filter(p => p.life > 0);
+    compactInPlace(particles, p => p.life > 0);
     for (const f of floaters) { f.life -= dt; f.y += f.vy * dt; }
-    floaters = floaters.filter(f => f.life > 0);
+    compactInPlace(floaters, f => f.life > 0);
     for (const m of mines) m.flash = Math.max(0, (m.flash||0) - dt);
     for (const t of trees) if (t.shake) t.shake = Math.max(0, t.shake - dt * 2.2);
     for (const s of stumps) s.life -= dt;
-    stumps = stumps.filter(s => s.life > 0);
+    compactInPlace(stumps, s => s.life > 0);
     for (const t of trees) if (t.falling) {
       t.falling.t += dt;
-      if (t.falling.t >= 1.2) { t.dead = true; deadDirty = true; stumps.push({ x: t.x, y: t.y, life: 25 }); t.falling = null; bumpTopology(); }
+      if (t.falling.t >= 1.2) { t.dead = true; deadDirty = true; stumps.push({ x: t.x, y: t.y, life: 25 }); t.falling = null;
+        bumpTopology("treeDead", dirtyRectForCircle(t.x, t.y, TREE_R + 8)); } // grid reach is TREE_R + 8
     }
     fogTimer -= dt; if (fogTimer <= 0) { fogTimer = .2; updateFog(); } // 5 Hz explored-mask refresh
     if (Math.random() < dt * 3 && particles.length < 500) { // ambient pollen drifting over the viewport
@@ -4443,7 +4894,13 @@ function openHelp() {
 function initWorld() { // full reset: world generation + every run-scoped array/state
   units = []; buildings = []; trees = []; mines = [];
   projectiles = []; particles = []; floaters = []; stumps = [];
-  deadDirty = false; propIndex = null; treeIndex = null;
+  deadDirty = false; propIndex = null; treeIndex = null; pendingDirty = []; depositCache.clear();
+  // Drop the routing grid itself, not just its dirty list: with a stale
+  // blockedGrid surviving, the first rebuild after a restart would take the
+  // patch path (dirty union <= 1440) and keep cells computed from the
+  // previous world. null + version -1 forces rebuildBlockedGrid() into a
+  // full rebuild on the first cellBlocked() after generateWorld().
+  blockedGrid = null; blockedGridVersion = -1;
   resources = { blue:{ gold:500, lumber:200 }, red:{ gold:500, lumber:200 } };
   elapsed = 0; paused = false; gameOver = false; selected = [];
   selSignature = "";
@@ -4454,6 +4911,12 @@ function initWorld() { // full reset: world generation + every run-scoped array/
   exploredGrid.fill(0);
   fogExploredCanvas = fogVisibleCanvas = fogExplored = fogVisible = null;
   generateWorld();
+  // Again after generation: spawnBuilding() inside generateWorld() rebuilds
+  // the grid before trees/mines are planted, and planting bumps nothing, so
+  // a grid built there (or patched by generateProps) would be tree-stale.
+  // Dropping it here guarantees the first cellBlocked() after initWorld()
+  // returns is a full rebuild against the complete new world.
+  blockedGrid = null; blockedGridVersion = -1; pendingDirty = [];
   cam.x = PLAYER_BASE.x - (W / cam.zoom) / 2; cam.y = PLAYER_BASE.y - (H / cam.zoom) / 2; clampCamera();
   buildCommandPanel(); refreshPortrait();
 }
