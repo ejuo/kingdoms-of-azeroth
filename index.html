@@ -125,7 +125,7 @@
       <div class="hpwrap"><div class="hpbar" id="infoHp" style="width:100%"></div></div>
       <p id="infoText">ЛКМ — выбрать / перетащить для выделения группы.<br>
         ПКМ — команда: идти, атаковать, собрать, построить, отремонтировать.<br>
-        Колесо — масштаб, WASD / края экрана — камера.</p>
+        Колесо — масштаб, стрелки / края экрана — камера.</p>
       <div class="queue" id="infoQueue"></div>
       <button id="idleBtn" disabled>Idle-рабочие: 0</button>
     </div>
@@ -140,7 +140,7 @@
     <ul class="startBullets">
       <li><span class="icon" data-icon="build:lumberMill"></span><span><b>Экономика</b> — крестьяне добывают золото и лес; лесопилка — точка сброса леса.</span></li>
       <li><span class="icon" data-icon="attackMove"></span><span><b>Бой</b> — армия из казарм, башня стреляет по вражеским юнитам.</span></li>
-      <li><span class="icon" data-icon="hold"></span><span><b>Управление</b> — ЛКМ: выбор, ПКМ: команда, колесо: масштаб, WASD: камера.</span></li>
+      <li><span class="icon" data-icon="hold"></span><span><b>Управление</b> — ЛКМ: выбор, ПКМ: команда, колесо: масштаб, стрелки / края экрана — камера.</span></li>
       <li><span class="icon" data-icon="repair"></span><span><b>Совет</b> — ведите крестьян за армией: при нападении они убегают.</span></li>
     </ul>
     <details class="helpDetails"><summary>Подробная справка</summary>
@@ -151,7 +151,7 @@
     <p>🏰 <b>Ратуша</b> — тренирует крестьян. <b>Казармы</b> — пехоту, лучников и рыцарей. <b>Башня</b> стреляет по врагам.</p>
     <p>🖱️ <b>ЛКМ</b> — выбор, <b>ПКМ</b> — команда, <b>перетаскивание</b> — групповая выборка, <b>A</b> + ЛКМ — движение с атакой, <b>S</b> — стоп, <b>H</b> — обороняться.</p>
     <p>🔧 <b>Ремонт:</b> крестьянин чинит повреждённые свои здания — ПКМ по зданию или кнопка «Ремонт» (R) и затем клик по зданию. Цена пропорциональна урону, ремонт идёт быстрее, чем строительство заново.</p>
-    <p>🏹 <b>Быстрые клавиши:</b> Q / W / E — юниты, B / F / T / L — здания, R — ремонт, Ctrl+A — вся армия, P — пауза, M — звук.</p>
+    <p>🏹 <b>Быстрые клавиши:</b> Q / W / E — юниты, G / B / F / T / L — здания (G — Ратуша), R — ремонт, Ctrl+A — вся армия, P — пауза, M — звук.</p>
     <p>⚠️ Первая вражеская волна придёт примерно через 2,5 минуты, дальше — раз в 1,5–2 минуты. Следи за мини-картой!</p>
     </details>
     <button class="bigbtn" id="startBtn">Играть</button>
@@ -246,6 +246,7 @@ let mouse = { x:0, y:0, wx:0, wy:0, down:false };
 let keys = {};
 let gameRunning = false, paused = false, gameOver = false, elapsed = 0;
 let soundOn = true, audioCtx = null;
+let helpPaused = false; // true when the help overlay paused a running game (resume on Играть)
 let entityId = 1;
 let groundCanvas = null;
 let decor = [];          // non-collidable shrubs/pines, drawn but never picked or blocked on
@@ -811,30 +812,62 @@ function nodeWorkRange(u, node) { return (node.kind === "mine" ? MINE_R : TREE_R
 /* Interrupting a carrier loses the load (as in WC2/SC): move/attack/build
    orders drop carry; only a new gather order or delivering keeps the cycle. */
 function dropLoad(u) { u.carry = 0; u.phase = null; }
-function orderGather(unit, node) {
-  unit.state = "gather"; unit.node = node; unit.target = null; unit.buildTarget = null; unit.repairTarget = null;
-  unit.fleeTimer = 0; dropLoad(unit); unit.phase = "toNode";
-  unit.autoLumber = node.kind === "tree"; // idle auto-retargets to the next tree (see updateUnit idle)
+/* Detach a unit as builder of any foundation (no-op if not assigned). */
+function detachBuilder(u) {
+  if (!u) return;
+  for (const f of buildings) if (f.builder === u) f.builder = null;
+}
+/* Repair refund, called from clearOrderState BEFORE repairTarget is cleared.
+   Guarded by u.repairPaid: payment-on-arrival (Phase 3 T3.3) is what sets it.
+   Until then repairs are still paid up front, so this must stay a safe
+   no-op and never refund an upfront payment. */
+function refundRepair(u) {
+  if (!u || !u.repairPaid) return; // Phase 3 T3.3 sets repairPaid on payment-on-arrival
+  u.repairPaid = false; // T3.3: proportional refund of the unworked portion goes here
+}
+/* Single reset point for every order: clears hold, path, targets, load and
+   pathing backoff state. keepLoad/keepNode only for stop/hold delivery
+   resume. Callers set their own state/targets after this. */
+function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
+  detachBuilder(u);
+  if (u.state === "repair") refundRepair(u); // before repairTarget is cleared
+  u.hold = false; u.autoLumber = false;
+  u.path = null; u.pathIndex = 0; u.goalX = null; u.goalY = null;
+  u.pathFailed = false; u.stuckTime = 0; u.lastWpDist = Infinity;
+  u.replanCount = 0; u.replanCooldown = 0; u.repathTimer = 0;
+  u.fleeTimer = 0; u.slideDir = 0;
+  u.target = null; u.buildTarget = null; u.repairTarget = null;
+  u.phase = null;
+  if (!keepNode) u.node = null;
+  if (!keepLoad) dropLoad(u);
+  u.nextPathRetry = 0; u.avoidUntil = 0; u.avoidNodeId = 0;
+}
+function orderGather(unit, node, auto = false) {
+  clearOrderState(unit);
+  unit.state = "gather"; unit.node = node; unit.phase = "toNode";
+  unit.autoLumber = !!auto; // explicit (right-click) orders: false; idle/AI/startup: true
   const p = nodeApproach(unit, node);
   if (!p) { unit.state = "idle"; unit.node = null; unit.phase = null; unit.pathFailed = false;
     unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return; }
   if (!setPath(unit, p.x, p.y)) { unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; }
 }
 function orderMove(u, x, y) {
-  u.state = "move"; u.autoLumber = false; u.target = null; u.node = null; u.buildTarget = null; u.repairTarget = null; u.hold = false; dropLoad(u);
+  clearOrderState(u);
+  u.state = "move";
   const p = sanitizeDestination(u, clamp(x, 20, WORLD_W-20), clamp(y, 20, WORLD_H-20));
   setPath(u, p.x, p.y);
 }
 function orderAttackMove(u, x, y) {
-  u.state = "attackMove"; u.autoLumber = false; u.target = null; u.node = null; u.buildTarget = null; u.repairTarget = null; u.hold = false; dropLoad(u);
+  clearOrderState(u);
+  u.state = "attackMove";
   // Callers aim at building centres (AI waves); sanitize to the wall, not inside.
   const p = sanitizeDestination(u, clamp(x, 20, WORLD_W-20), clamp(y, 20, WORLD_H-20));
   setPath(u, p.x, p.y);
 }
 function orderAttack(u, target) {
   if (target && target.team && target.team === u.team) return; // depth defence: never attack an ally (mines have team:null)
-  u.state = "attack"; u.autoLumber = false; u.target = target; u.node = null; u.buildTarget = null; u.repairTarget = null; u.attackTimer = 0; dropLoad(u);
-  u.path = null; u.repathTimer = 0; // unit targets are routed by the attack case (followPath), not a stale path
+  clearOrderState(u);
+  u.state = "attack"; u.target = target; u.attackTimer = 0;
   if (target.kind === "building") {
     const p = standPointForRect(target, u.x, u.y, u.radius + 10);
     u.attackStandX = p.x; u.attackStandY = p.y; u.repathTimer = 0;
@@ -842,17 +875,21 @@ function orderAttack(u, target) {
   }
 }
 function orderFlee(u, fromX, fromY) {
-  u.state = "flee"; u.autoLumber = false; u.fleeTimer = 3; u.fleeFrom = { x: fromX, y: fromY };
-  u.target = null; u.node = null; u.buildTarget = null; u.repairTarget = null; dropLoad(u);
+  clearOrderState(u);
+  u.state = "flee"; u.fleeTimer = 3; u.fleeFrom = { x: fromX, y: fromY };
   const a = Math.atan2(u.y - fromY, u.x - fromX);
   const p = sanitizeDestination(u, clamp(u.x + Math.cos(a)*190, 20, WORLD_W-20), clamp(u.y + Math.sin(a)*190, 20, WORLD_H-20));
   setPath(u, p.x, p.y);
 }
 function orderBuild(unit, foundation) {
   if (!foundation || foundation.team !== unit.team) return; // depth defence: build only own foundations
-  unit.state = "build"; unit.autoLumber = false; unit.buildTarget = foundation; unit.target = null; unit.node = null; unit.repairTarget = null; dropLoad(unit);
+  clearOrderState(unit);
+  unit.state = "build"; unit.buildTarget = foundation;
   const p = standPointForRect(foundation, unit.x, unit.y, unit.radius + 10);
-  setPath(unit, p.x, p.y);
+  const ok = setPath(unit, p.x, p.y);
+  if (ok) foundation.builder = unit; // claim immediately, not on arrival
+  else unit.nextPathRetry = elapsed + 2; // backoff so AI assignment does not re-issue the same peon every frame
+  return ok;
 }
 /* Repair: a peon walks to the wall of a damaged, completed, own building
    and hammers it back to full HP. The price is charged up front and scales
@@ -867,9 +904,9 @@ function orderRepair(unit, building) {
   if (unit.type !== "peon" || !building || building.team !== unit.team || building.dead ||
       building.underConstruction || building.hp >= building.maxHp) return false;
   if (!canAfford(unit.team, repairCost(building))) return false;
+  clearOrderState(unit);
   pay(unit.team, repairCost(building));
-  unit.state = "repair"; unit.repairTarget = building; unit.target = null; unit.node = null;
-  unit.buildTarget = null; unit.autoLumber = false; dropLoad(unit);
+  unit.state = "repair"; unit.repairTarget = building;
   const p = standPointForRect(building, unit.x, unit.y, unit.radius + 10);
   setPath(unit, p.x, p.y);
   return true;
@@ -1157,9 +1194,9 @@ function updateUnit(u, dt) {
       break; }
     case "build": {
       const f = u.buildTarget;
-      if (!f || !f.underConstruction || f.dead) { u.state = "idle"; break; }
+      if (!f || !f.underConstruction || f.dead) { detachBuilder(u); u.state = "idle"; u.buildTarget = null; break; }
       if (followPath(u, dt)) {
-        if (u.pathFailed) { u.state = "idle"; u.buildTarget = null; u.pathFailed = false; }
+        if (u.pathFailed) { detachBuilder(u); u.state = "idle"; u.buildTarget = null; u.pathFailed = false; u.nextPathRetry = elapsed + 2; }
         else { f.builder = u; u.angle = Math.atan2(f.y - u.y, f.x - u.x); }
       }
       break; }
@@ -1206,7 +1243,7 @@ function updateUnit(u, dt) {
         for (const t of trees) if (!t.dead && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil)) {
           const d = dist(u.x, u.y, t.x, t.y); if (d < btd) { btd = d; bt = t; }
         }
-        if (bt) { orderGather(u, bt); break; }
+        if (bt) { orderGather(u, bt, true); break; }
       }
       // Peons do NOT auto-attack on idle (WC2: they flee when hit); military do.
       if (u.type !== "peon") {
@@ -1220,7 +1257,8 @@ function updateBuilding(b, dt) {
   if (b.dead) return;
   b.flash = Math.max(0, b.flash - dt);
   if (b.underConstruction) {
-    if (b.builder && !b.builder.dead && rectDist(b.builder.x, b.builder.y, b) < b.builder.radius + 40) {
+    if (b.builder && (b.builder.dead || b.builder.state !== "build" || b.builder.buildTarget !== b)) b.builder = null; // lazy detach
+    if (b.builder && b.builder.state === "build" && b.builder.buildTarget === b && rectDist(b.builder.x, b.builder.y, b) < b.builder.radius + 40) {
       b.progress += dt / b.buildTime;
       // hammering dust: puffs at a random point on the rising wall line
       b.fxTimer = (b.fxTimer || 0) - dt;
@@ -1306,7 +1344,9 @@ function updateAI(dt) {
   for (const f of buildings.filter(b => b.team === "red" && b.underConstruction)) {
     if (f.builder) continue;
     const cand = units.filter(u => u.team === "red" && u.type === "peon" && !u.dead &&
-        (u.state === "idle" || (u.state === "gather" && u.node && u.node.kind === "tree")))
+        (u.state === "idle" || (u.state === "gather" && u.node && u.node.kind === "tree")) &&
+        u.state !== "build" && !(u.state === "build" && u.buildTarget === f) &&
+        elapsed >= (u.nextPathRetry || 0) && !u.pathFailed)
       .sort((p, q) => dist(p.x, p.y, f.x, f.y) - dist(q.x, q.y, f.x, f.y))[0];
     if (cand) orderBuild(cand, f);
   }
@@ -1327,9 +1367,9 @@ function updateAI(dt) {
     const miners = units.filter(o => o.team==="red" && o.state==="gather" && o.node && o.node.kind==="mine").length;
     let bestMine=null, bd=1e9;
     for (const m of mines) if (!m.dead && m.amount > 0 && dist(u.x,u.y,m.x,m.y) < bd) { bd=dist(u.x,u.y,m.x,m.y); bestMine=m; }
-    if (bestMine && miners < 4) orderGather(u, bestMine);
+    if (bestMine && miners < 4) orderGather(u, bestMine, true);
     else { let bt=null, btd=1e9; for (const t of trees) if (!t.dead && dist(u.x,u.y,t.x,t.y) < btd) { btd=dist(u.x,u.y,t.x,t.y); bt=t; }
-           if (bt) orderGather(u, bt); else if (bestMine) orderGather(u, bestMine); }
+           if (bt) orderGather(u, bt, true); else if (bestMine) orderGather(u, bestMine, true); }
   }
   if (ai.trainTimer <= 0) {
     ai.trainTimer = 1.5;
@@ -1672,8 +1712,8 @@ function generateWorld() {
   for (let i=0;i<6;i++) peons.push(spawnUnit("peon", "blue", PLAYER_BASE.x + rand(-90,90), PLAYER_BASE.y + 130 + rand(-20,30)));
   // Opening economy: 3 to gold, 2 to the nearest trees, 1 stays idle as a builder.
   const nearTrees = [...trees].sort((a,b) => dist(a.x,a.y,PLAYER_BASE.x,PLAYER_BASE.y) - dist(b.x,b.y,PLAYER_BASE.x,PLAYER_BASE.y));
-  peons.slice(0,3).forEach(p => orderGather(p, mines[0]));
-  peons.slice(3,5).forEach((p,i) => orderGather(p, nearTrees[i] || trees[0]));
+  peons.slice(0,3).forEach(p => orderGather(p, mines[0], true));
+  peons.slice(3,5).forEach((p,i) => orderGather(p, nearTrees[i] || trees[0], true));
   // Enemy base
   // Enemy start mirrors the player (TH + 6 peons, same resources), with only
   // one instant barracks/tower/farm as a head start — not two of each plus
@@ -1684,7 +1724,7 @@ function generateWorld() {
   spawnBuilding("farm", "red", ENEMY_BASE.x, ENEMY_BASE.y + 230, true);
   for (let i=0;i<6;i++) {
     const p = spawnUnit("peon", "red", ENEMY_BASE.x + rand(-90,90), ENEMY_BASE.y + 130 + rand(-20,30));
-    if (i < 4) orderGather(p, mines[1]);
+    if (i < 4) orderGather(p, mines[1], true);
   }
   generateProps();
   updateFog();
@@ -2706,7 +2746,7 @@ function updateHUD() {
   } else {
     infoName.textContent = "Ничего не выбрано";
     hpWrap.style.display = "none";
-    infoText.innerHTML = "ЛКМ — выбрать / перетащить для выделения группы.<br>ПКМ — команда: идти, атаковать, собрать, построить.<br>Колесо — масштаб, WASD / края экрана — камера.";
+    infoText.innerHTML = "ЛКМ — выбрать / перетащить для выделения группы.<br>ПКМ — команда: идти, атаковать, собрать, построить.<br>Колесо — масштаб, стрелки / края экрана — камера.";
     infoQueue.innerHTML = "";
   }
 }
@@ -2757,12 +2797,16 @@ function buildCommandPanel() {
     if (selBuilding.team === "blue" && selBuilding.type === "townHall" && !selBuilding.underConstruction) {
       wrap.appendChild(cmdButton("train:peon","Крестьянин",costHTML(UNITS.peon),"Q","train:peon"));
       addBuild("townHall"); addBuild("barracks"); addBuild("farm"); addBuild("tower"); addBuild("lumberMill");
+      if (selBuilding.queue.length) wrap.appendChild(cmdButton("stop","Отмена","","","cancel:queue"));
     } else if (selBuilding.team === "blue" && selBuilding.type === "barracks" && !selBuilding.underConstruction) {
       wrap.appendChild(cmdButton("train:footman","Пехотинец",costHTML(UNITS.footman),"Q","train:footman"));
       wrap.appendChild(cmdButton("train:archer", unitName("archer","blue"), costHTML(UNITS.archer),"W","train:archer"));
       wrap.appendChild(cmdButton("train:knight", unitName("knight","blue"), costHTML(UNITS.knight),"E","train:knight"));
+      if (selBuilding.queue.length) wrap.appendChild(cmdButton("stop","Отмена","","","cancel:queue"));
     } else {
       wrap.appendChild(cmdButton("noop", BUILDINGS[selBuilding.type].name, "", "", "noop"));
+      if (selBuilding.team === "blue" && selBuilding.underConstruction)
+        wrap.appendChild(cmdButton("stop","Отмена строительства","","","cancel:build"));
       if (selBuilding.team !== "blue") {
         const ph = document.createElement("div"); ph.className = "emptyHint";
         ph.textContent = "Инспекция: команды недоступны";
@@ -2798,27 +2842,61 @@ function refreshCommandPanel() {
     }
   });
 }
+/* Targeting modes are exclusive: exactly one of placement / repairMode /
+   pendingAttackMove may be armed at a time. */
+function clearModes() { placement = null; repairMode = false; pendingAttackMove = false; }
+function setMode(mode, arg) {
+  clearModes();
+  if (mode === "build") placement = { type: arg };
+  else if (mode === "repair") repairMode = true;
+  else if (mode === "attackMove") pendingAttackMove = true;
+}
 function handleCommand(action) {
+  if (paused) return;
   const [act, arg] = action.split(":");
   if (act === "noop") return;
+  if (act === "cancel") {
+    const b = selected[0];
+    if (arg === "queue" && b && b.kind === "building" && b.team === "blue" && b.queue.length) {
+      const popped = b.queue.pop(), d = UNITS[popped];
+      if (b.queue.length === 0) { // was first/only: refund only the unworked part
+        const ratio = clamp(1 - b.queueTimer / (d.trainTime || 1), 0, 1);
+        res(b.team).gold += Math.floor((d.gold || 0) * ratio);
+        res(b.team).lumber += Math.floor((d.lumber || 0) * ratio);
+        b.queueTimer = 0;
+      } else { res(b.team).gold += d.gold || 0; res(b.team).lumber += d.lumber || 0; }
+      buildCommandPanel();
+    }
+    if (arg === "build" && b && b.kind === "building" && b.team === "blue" && b.underConstruction) {
+      const d = BUILDINGS[b.type], ratio = clamp(1 - (b.progress || 0), 0, 1);
+      res("blue").gold += Math.floor((d.gold || 0) * ratio);
+      res("blue").lumber += Math.floor((d.lumber || 0) * ratio);
+      if (b.builder) { const bu = b.builder; clearOrderState(bu); bu.state = "idle"; }
+      buildings = buildings.filter(x => x !== b);
+      bumpTopology(); selected = [];
+    }
+    return;
+  }
   if (act === "train") {
     const b = selected[0];
     if (b && b.kind === "building" && b.team === "blue" && startProduction(b, arg)) buildCommandPanel();
   }
   // build/repair/attackMove: never arm a targeting mode from a non-blue unit selection.
   const unitOnlyNonOwn = selected.length > 0 && selected.some(e => e.kind === "unit") && !ownUnits().length;
-  if (act === "build" && !unitOnlyNonOwn) { placement = { type: arg }; pendingAttackMove = false; showHint("Выберите место для «" + BUILDINGS[arg].name + "». ПКМ — отмена."); }
-  if (act === "repair" && !unitOnlyNonOwn) { repairMode = true; pendingAttackMove = false; showHint("Выберите повреждённое своё здание для ремонта. ПКМ / Esc — отмена."); }
-  if (act === "attackMove" && !unitOnlyNonOwn) pendingAttackMove = true;
+  if (act === "build" && !unitOnlyNonOwn) {
+    if (!canAfford("blue", BUILDINGS[arg])) { clearModes(); showHint("Не хватает ресурсов для «" + BUILDINGS[arg].name + "»."); }
+    else { setMode("build", arg); showHint("Выберите место для «" + BUILDINGS[arg].name + "». ПКМ — отмена."); }
+  }
+  if (act === "repair" && !unitOnlyNonOwn) { setMode("repair"); showHint("Выберите повреждённое своё здание для ремонта. ПКМ / Esc — отмена."); }
+  if (act === "attackMove" && !unitOnlyNonOwn) setMode("attackMove");
   // Stop halts movement but a carrier keeps its load and its node (idle then
   // resumes delivery); a gatherer without a load just goes idle.
-  if (act === "stop") ownUnits().forEach(u => {
-    u.autoLumber = false; // an explicit Stop must not be undone by the idle auto-retarget
-    // Carrier: stop harvesting, keep load+node — idle then delivers it and goes idle.
-    if (u.state === "gather" && u.carry > 0) { u.state="idle"; u.path=null; u.phase=null; u.repairTarget=null; return; }
-    u.state="idle"; u.target=null; u.node=null; u.buildTarget=null; u.repairTarget=null; u.path=null; dropLoad(u);
-  });
-  if (act === "hold") ownUnits().forEach(u => { u.state="idle"; u.hold=true; u.autoLumber=false; u.repairTarget=null; });
+  if (act === "stop") { clearModes(); ownUnits().forEach(u => {
+    // Carrier (gathering, or held via H which leaves state idle): keep load+node so idle resumes delivery.
+    if (u.carry > 0 && u.node) { clearOrderState(u, { keepLoad: true, keepNode: true }); u.state = "idle"; return; }
+    clearOrderState(u); u.state = "idle";
+  }); }
+  if (act === "hold") { clearModes(); ownUnits().forEach(u => { clearOrderState(u, { keepLoad: true, keepNode: true }); u.state = "idle"; u.hold = true; }); }
 }
 
 /* ============================== INPUT ============================== */
@@ -2834,21 +2912,25 @@ canvas.addEventListener("mousedown", e => {
   if (!gameRunning || gameOver) return;
   const w = screenToWorld(e.clientX, e.clientY);
   mouse.wx = w.x; mouse.wy = w.y;
+  if (paused) { // viewing only: drag selection stays, command branches are blocked
+    if (e.button === 0) { mouse.down = true; dragging = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY }; }
+    return;
+  }
   if (e.button === 2) { handleRightClick(w); return; }
   if (e.button !== 0) return;
   mouse.down = true;
   if (pendingAttackMove) {
     ownUnits().forEach(u => orderAttackMove(u, w.x, w.y));
-    pendingAttackMove = false; return;
+    clearModes(); return;
   }
   if (placement) {
     const b = placeBuilding(placement.type, "blue", w.x, w.y);
-    if (b) { beep(440, .1, "square"); placement = null; selected = [b]; }
-    else { beep(140, .15, "sawtooth", .06); showHint("Нельзя построить здесь (нет места или ресурсов)."); }
+    if (b) { beep(440, .1, "square"); clearModes(); selected = [b]; }
+    else { beep(140, .15, "sawtooth", .06); showHint("Нельзя построить здесь (нет места или ресурсов)."); } // failed placement keeps the mode
     return;
   }
   if (repairMode) {
-    repairMode = false;
+    clearModes();
     const hit = pickEntityAt(w.x, w.y);
     if (hit && hit.kind === "building" && hit.team === "blue" && !hit.underConstruction && hit.hp < hit.maxHp) {
       const peons = selected.filter(e => e.kind === "unit" && e.type === "peon" && e.team === "blue");
@@ -2883,9 +2965,8 @@ window.addEventListener("mouseup", e => {
   beep(620, .05, "sine", .05);
 });
 function handleRightClick(w) {
-  if (placement) { placement = null; return; }
-  if (repairMode) { repairMode = false; return; }
-  pendingAttackMove = false;
+  if (placement || repairMode) { clearModes(); return; }
+  if (pendingAttackMove) clearModes(); // right-click is a normal order, not attackMove
   const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
   if (selB) {
     if ((selB.type === "townHall" || selB.type === "barracks") && !selB.underConstruction) {
@@ -2899,19 +2980,19 @@ function handleRightClick(w) {
   const enemy = pickEntityAt(w.x, w.y);
   if (enemy && enemy.team === "red") { us.forEach(u => orderAttack(u, enemy)); beep(200, .06, "square", .05); return; }
   if (enemy && enemy.kind === "mine") { // neutral mine: peons mine it, others attack it (WC2: attackable, very tough)
-    us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy));
+    us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy, false));
     us.filter(u => u.type !== "peon").forEach(u => orderAttack(u, enemy));
     return;
   }
   if (enemy && enemy.kind === "tree") { // trees are chopped only, never attacked
-    us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy));
+    us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy, false));
     us.filter(u => u.type !== "peon").forEach(u => orderMove(u, w.x, w.y));
     return;
   }
   const node = pickNodeAt(w.x, w.y);
   if (node) {
     const workers = us.filter(u => u.type === "peon");
-    workers.forEach(u => orderGather(u, node));
+    workers.forEach(u => orderGather(u, node, false));
     us.filter(u => u.type !== "peon").forEach(u => orderMove(u, w.x, w.y));
     return;
   }
@@ -2953,14 +3034,21 @@ mini.addEventListener("mousedown", e => {
 });
 window.addEventListener("keydown", e => {
   keys[e.key.toLowerCase()] = true;
+  if (e.repeat) return; // held keys move the camera (arrows) but fire commands once
+  const k = e.key.toLowerCase();
+  if (k === "f1") { e.preventDefault(); openHelp(); return; }
   if (!gameRunning || gameOver) return;
-  if (e.key === "Escape") { placement = null; pendingAttackMove = false; repairMode = false; }
+  if (paused && !["p", "m", "escape"].includes(k)) return; // paused: only pause/sound/help/escape
+  if (k === "escape") { clearModes(); }
+  if (e.ctrlKey && k === "a") { e.preventDefault(); clearModes(); selected = units.filter(u => u.team==="blue" && !u.dead); }
+  if (k === "p") { togglePause(); return; }
+  if (k === "m") { toggleSound(); return; }
+  if (e.shiftKey || e.ctrlKey) return; // Shift+S/Shift+H queue orders (Phase 6); Shift+A etc. are no-ops for now
   const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
   const us = ownUnits();
-  const k = e.key.toLowerCase();
   if (k === "s" && us.length) handleCommand("stop");
   if (k === "h" && us.length) handleCommand("hold");
-  if (k === "a" && us.length) pendingAttackMove = true;
+  if (k === "a" && us.length) setMode("attackMove");
   if (selB && selB.type === "townHall" && k === "q") handleCommand("train:peon");
   if (selB && selB.type === "barracks") {
     if (k === "q") handleCommand("train:footman");
@@ -2975,19 +3063,14 @@ window.addEventListener("keydown", e => {
     if (k === "l") handleCommand("build:lumberMill");
     if (k === "r") handleCommand("repair");
   }
-  if (e.ctrlKey && k === "a") { e.preventDefault(); selected = units.filter(u => u.team==="blue" && !u.dead); }
-  if (k === "p") togglePause();
-  if (k === "m") toggleSound();
 });
 window.addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
-function updateCamera(dt) {
+function updateCamera(dt) { // arrows + edge-scroll only (WASD are commands)
   const spd = 900 / cam.zoom;
-  if (keys["w"] || keys["arrowup"]) cam.y -= spd * dt;
-  if (keys["s"] && keys["shift"]) cam.y += spd * dt;
+  if (keys["arrowup"]) cam.y -= spd * dt;
   if (keys["arrowdown"]) cam.y += spd * dt;
-  if (keys["a"] && keys["shift"]) cam.x -= spd * dt;
   if (keys["arrowleft"]) cam.x -= spd * dt;
-  if (keys["d"] || keys["arrowright"]) cam.x += spd * dt;
+  if (keys["arrowright"]) cam.x += spd * dt;
   if (!mouse.down) {
     if (mouse.x < 8) cam.x -= spd * dt;
     if (mouse.x > W - 8) cam.x += spd * dt;
@@ -3020,6 +3103,7 @@ function loop(ts) {
     floaters = floaters.filter(f => f.life > 0);
     units = units.filter(u => !u.dead);
     buildings = buildings.filter(b => !b.dead);
+    for (const b of buildings) if (b.builder && (b.builder.dead || !units.includes(b.builder))) b.builder = null; // no dangling builder refs
     for (const m of mines) m.flash = Math.max(0, (m.flash||0) - dt);
     for (const t of trees) if (t.shake) t.shake = Math.max(0, t.shake - dt * 2.2);
     for (const s of stumps) s.life -= dt;
@@ -3041,13 +3125,47 @@ function loop(ts) {
   }
   hudTimer -= dt;
   if (hudTimer <= 0) { hudTimer = .15; updateHUD(); refreshCommandPanel(); }
-  const sig = selected.map(e => e.id).join(",") + "|" + (placement ? placement.type : "") + "|" + (repairMode ? "repair" : "");
+  const sig = selected.map(e => e.id).join(",") + "|" + (placement ? placement.type : "") + "|" + (repairMode ? "repair" : "") + "|" + (pendingAttackMove ? "atk" : "");
   if (sig !== selSignature) { selSignature = sig; buildCommandPanel(); refreshPortrait(); }
   render();
 }
-function togglePause() {
-  paused = !paused; $("pauseBtn").innerHTML = paused ? ICONS.play : ICONS.pause;
+function setPaused(v) {
+  paused = !!v; const btn = $("pauseBtn"); if (btn) btn.innerHTML = paused ? ICONS.play : ICONS.pause;
   if (paused) showHint("Пауза"); else showHint("Продолжаем!");
+}
+function togglePause() { setPaused(!paused); }
+function openHelp() {
+  if (gameRunning && !gameOver && !paused) { helpPaused = true; setPaused(true); }
+  $("startScreen").classList.remove("hidden");
+  const d = $("startScreen").querySelector("details"); if (d) d.open = true;
+}
+function initWorld() { // full reset: world generation + every run-scoped array/state
+  units = []; buildings = []; trees = []; mines = [];
+  projectiles = []; particles = []; floaters = []; stumps = [];
+  resources = { blue:{ gold:500, lumber:200 }, red:{ gold:500, lumber:200 } };
+  elapsed = 0; paused = false; gameOver = false; selected = [];
+  selSignature = "";
+  const pbtn = $("pauseBtn"); if (pbtn) pbtn.innerHTML = ICONS.pause;
+  clearModes();
+  ai = { trainTimer: 0, waveTimer: 160, towerTimer: 120, blueBaseKnown: false, waveWarned: true, wavesSent: 0 };
+  exploredGrid.fill(0);
+  fogExploredCanvas = fogVisibleCanvas = fogExplored = fogVisible = null;
+  generateWorld();
+  cam.x = PLAYER_BASE.x - (W / cam.zoom) / 2; cam.y = PLAYER_BASE.y - (H / cam.zoom) / 2; clampCamera();
+  buildCommandPanel(); refreshPortrait();
+}
+function startGame() { // repeat "Играть" only closes the overlay/help (no world reset)
+  if (gameRunning && !gameOver) {
+    $("startScreen").classList.add("hidden");
+    if (helpPaused) { helpPaused = false; setPaused(false); }
+    return;
+  }
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  initWorld();
+  gameRunning = true; lastTime = 0;
+  $("startScreen").classList.add("hidden");
+  showHint("Соберите ресурсы и постройте Казармы! Первая вражеская волна придёт примерно через 2,5 минуты.");
 }
 function toggleSound() {
   soundOn = !soundOn; $("soundBtn").innerHTML = soundOn ? ICONS.soundOn : ICONS.soundOff;
@@ -3064,6 +3182,9 @@ window.__debug = function () {
     if (typeof e.loads === "number") o.loads = e.loads;
     if (typeof e.amount === "number") o.amount = e.amount;
     if (e.hold !== undefined) o.hold = e.hold;
+    if (typeof e.carry === "number") o.carry = e.carry;
+    if (e.autoLumber !== undefined) o.autoLumber = e.autoLumber;
+    if (typeof e.progress === "number" && e.kind === "building") o.progress = e.progress;
     if (e.node) o.node = { id: e.node.id, kind: e.node.kind };
     if (e.target) o.target = { id: e.target.id, kind: e.target.kind, team: e.target.team !== undefined ? e.target.team : null };
     return o;
@@ -3073,8 +3194,10 @@ window.__debug = function () {
     resources: { blue: { ...resources.blue }, red: { ...resources.red } },
     selected: selected.map(snap),
     buildings: buildings.map(b => ({ id: b.id, type: b.type, team: b.team, x: b.x, y: b.y, hp: b.hp, maxHp: b.maxHp,
-      underConstruction: b.underConstruction, queue: b.queue.slice(), rallyX: b.rallyX, rallyY: b.rallyY })),
+      underConstruction: b.underConstruction, progress: b.progress, builder: b.builder ? b.builder.id : null,
+      queue: b.queue.slice(), queueTimer: b.queueTimer, rallyX: b.rallyX, rallyY: b.rallyY })),
     units: units.map(snap),
+    modes: { placement: placement ? placement.type : null, repairMode, pendingAttackMove },
     counts: { units: units.length, buildings: buildings.length, trees: trees.length, mines: mines.length },
     cam: { ...cam }
   };
@@ -3082,28 +3205,19 @@ window.__debug = function () {
 
 /* ============================== START ============================== */
 resize();
-generateWorld();
-cam.x = PLAYER_BASE.x - (W / cam.zoom) / 2; cam.y = PLAYER_BASE.y - (H / cam.zoom) / 2; clampCamera();
-buildCommandPanel();
-refreshPortrait();
+initWorld();
 document.querySelectorAll("#startScreen [data-icon]").forEach(el => { el.innerHTML = ICONS[el.dataset.icon] || ""; });
 requestAnimationFrame(loop);
-$("startBtn").addEventListener("click", () => {
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  if (audioCtx.state === "suspended") audioCtx.resume();
-  $("startScreen").classList.add("hidden");
-  gameRunning = true; lastTime = 0;
-  showHint("Соберите ресурсы и постройте Казармы! Первая вражеская волна придёт примерно через 2,5 минуты.");
-});
+$("startBtn").addEventListener("click", startGame);
 $("pauseBtn").addEventListener("click", togglePause);
 $("soundBtn").addEventListener("click", toggleSound);
-$("helpBtn").addEventListener("click", () => { $("startScreen").classList.remove("hidden");
-  const d = $("startScreen").querySelector("details"); if (d) d.open = true; });
+$("helpBtn").addEventListener("click", openHelp);
 $("idleBtn").addEventListener("click", () => {
   const idle = units.filter(u => u.team==="blue" && u.type==="peon" && u.state==="idle" && !u.dead);
   if (idle.length) selected = [idle[0]];
 });
 document.querySelector("#commands").addEventListener("click", e => {
+  if (paused) return;
   const btn = e.target.closest(".cmd"); if (btn) handleCommand(btn.dataset.action);
 });
 </script>
