@@ -239,12 +239,14 @@ const ECON = { goldLoad:5, lumberLoad:5, millBonus:2, goldHarvest:2.2, lumberHar
   carrySpeed:0.7, mineHp:3000, mineArmor:10, treeLoads:[3,5], repairTimeFactor:0.55 };
 let resources = { blue:{ gold:500, lumber:200 }, red:{ gold:500, lumber:200 } };
 let minimapPing = null;         // {x, y, t} minimap click ping
+let miniDrag = null;            // {cx0, cy0, camX0, camY0, moved} minimap drag-pan
 let selected = [];               // units[] or [building]
 let placement = null;            // {type} while placing
 let repairMode = false;          // targeting mode: next left-click picks a damaged own building
 let pendingAttackMove = false;
 let dragging = null;             // {x0,y0,x1,y1} screen coords
 let mouse = { x:0, y:0, wx:0, wy:0, down:false };
+let mouseSeen = false;           // UI-2: edge-scroll only after the first mousemove
 let keys = {};
 let gameRunning = false, paused = false, gameOver = false, elapsed = 0;
 let soundOn = true, audioCtx = null;
@@ -1273,7 +1275,7 @@ function spawnUnit(type, team, x, y) {
     escaping:false, escapeCooldown:0, stallReplanFailed:false,
     escapeAnchorX:null, escapeAnchorY:null, escapeAnchorSince:0,
     pathTopologyVersion:-1, avoidCell:null, repairPaid:false, repairStartHp:null, repairPaidCost:null,
-    depositTarget:null, depositGoalX:null, depositGoalY:null };
+    depositTarget:null, depositGoalX:null, depositGoalY:null, orderQueue: [] };
   // Spawn jitter (T2.9): up to 6 random offsets, first !pointBlocked at
   // radius+2; then iterative resolveCollision; if still blocked, fall back
   // to the nearest free point near the requested spawn.
@@ -1409,8 +1411,14 @@ function nodeApproach(u, node) {
     }
   }
   if (!cands.length) return null;
-  cands.sort((p, q) => dist(u.x, u.y, p.x, p.y) - dist(u.x, u.y, q.x, q.y));
-  return cands[0];
+  // Prefer a stand point actually inside work range: the nearest-to-unit
+  // candidate may sit on an outer ring (blocked inner rings) and then the
+  // toNode arrival check would re-derive the same point forever.
+  const wr = nodeWorkRange(u, node);
+  const inRange = cands.filter(c => dist(node.x, node.y, c.x, c.y) <= wr);
+  const pool = inRange.length ? inRange : cands;
+  pool.sort((p, q) => dist(u.x, u.y, p.x, p.y) - dist(u.x, u.y, q.x, q.y));
+  return pool[0];
 }
 /* Walk `delta` px along the expanded-rect perimeter (clockwise from the
    top-left corner). Used to spread simultaneous carriers along the wall
@@ -1603,6 +1611,7 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   detachBuilder(u);
   detachRepair(u); // before repairTarget is cleared: proportional refund if paid
   u.hold = false; u.autoLumber = false;
+  u.orderQueue = []; // T6.3: any fresh order (via order*) replaces the pending queue
   u.path = null; u.pathIndex = 0; u.goalX = null; u.goalY = null;
   u.goalState = null;
   u.pathFailed = false; u.stuckTime = 0; u.lastWpDist = Infinity;
@@ -1622,6 +1631,110 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   // re-captures it first when it is called from attackMove.
   u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false;
   u.losBlockTimer = 0;
+}
+/* T6.3 stop/hold as immediate commands. Stop clears the queue (through
+   clearOrderState); hold pauses it — the queue is restored so consumption
+   resumes once hold is released. A carrier keeps load+node so idle resumes
+   delivery after stop/hold, matching handleCommand's previous behaviour. */
+function doStop(u) {
+  if (u.carry > 0 && u.node) { clearOrderState(u, { keepLoad: true, keepNode: true }); u.state = "idle"; return; }
+  clearOrderState(u); u.state = "idle";
+}
+function doHold(u) {
+  const q = (u.orderQueue || []).slice();
+  clearOrderState(u, { keepLoad: true, keepNode: true });
+  u.orderQueue = q; u.state = "idle"; u.hold = true;
+}
+function canExecuteImmediately(u) {
+  return u.state === "idle" && !u.hold && !u.path && elapsed >= (u.nextPathRetry || 0);
+}
+function enqueueOrder(u, d) {
+  if (!u.orderQueue) u.orderQueue = [];
+  if (u.orderQueue.length >= 5) { showHint("Очередь приказов полна (5)."); return false; }
+  u.orderQueue.push(d); return true;
+}
+function attemptShiftOrder(u, d) {
+  if (canExecuteImmediately(u)) {
+    if (d.kind === "stop") { doStop(u); return true; }
+    if (d.kind === "hold") { doHold(u); return true; }
+    u.orderQueue = []; // an immediate Shift order replaces pending queued orders
+    const r = dispatchOrder(u, d);
+    // gather/build/repair path failures are driven solely by the
+    // nextPathRetry-gated queue consumption: requeue unconditionally and
+    // force idle, because orderGather's setPath-failure branch leaves
+    // state="gather" (only its nodeApproach-null branch goes idle), so an
+    // idle-only guard would burn the descriptor while the unit kept
+    // retrying the same order on its own. build/repair already go idle on
+    // failure; forcing idle here is a no-op for them. move/attackMove keep
+    // the idle-only guard: they stay non-idle and own their T2.6 retry.
+    if (r === "pathFail" && (d.kind === "gather" || d.kind === "build" || d.kind === "repair")) {
+      u.orderQueue.unshift(d);
+      u.state = "idle"; u.path = null; u.pathIndex = 0;
+    } else if (r === "pathFail" && u.state === "idle") u.orderQueue.unshift(d);
+    return r;
+  }
+  return enqueueOrder(u, d);
+}
+function findUnitById(id) { return units.find(e => e.id === id) || null; }
+function findBuildingById(id) { return buildings.find(e => e.id === id) || null; }
+function findNodeById(id) {
+  for (const t of trees) if (t.id === id) return t;
+  for (const m of mines) if (m.id === id) return m;
+  return null;
+}
+function findAttackTargetById(id) {
+  return findUnitById(id) || findBuildingById(id) || mines.find(m => m.id === id) || null;
+}
+/* T6.3 single consumption point: resolve descriptors by id, revalidate
+   against live state, then call the matching order*. Tri-state result:
+   "ok" — issued (including a move/attackMove/gather that stays non-idle
+   and owns its own path retry); "pathFail" — the descriptor passed
+   revalidation but the order* failed on setPath/stand exhaustion and set
+   nextPathRetry backoff (the caller requeues it when the unit went idle,
+   so the descriptor is not burned); "invalid" — target missing/dead/wrong
+   team/wrong state, drop silently. Distinguishing pathFail from invalid
+   relies on nextPathRetry having advanced past its pre-call value:
+   clearOrderState zeroes it, so only the path-failure branches (which
+   set elapsed + 2) advance it, while pre-clear validation failures do
+   not. The remaining queue is restored around order* because
+   clearOrderState clears it. */
+function dispatchOrder(u, d) {
+  if (!d || typeof d.kind !== "string") return "invalid";
+  if (d.kind === "stop") { doStop(u); return "ok"; }
+  if (d.kind === "hold") { doHold(u); return "ok"; }
+  const rest = (u.orderQueue || []).slice();
+  const retryBefore = u.nextPathRetry || 0;
+  let ok;
+  if (d.kind === "move" || d.kind === "attackMove") {
+    if (d.x == null || d.y == null) return "invalid";
+    ok = d.kind === "move" ? orderMove(u, d.x, d.y) : orderAttackMove(u, d.x, d.y);
+  } else if (d.kind === "attack") {
+    const t = findAttackTargetById(d.targetId);
+    if (!t || t.dead || t.kind === "tree") return "invalid";
+    if (t.team && t.team === u.team) return "invalid"; // never attack an ally (mines: team null)
+    orderAttack(u, t); u.orderQueue = rest; return "ok";
+  } else if (d.kind === "gather") {
+    const n = findNodeById(d.nodeId);
+    if (!n || n.dead) return "invalid";
+    if (n.kind === "tree" && (n.loads <= 0 || n.falling)) return "invalid";
+    if (n.kind === "mine" && n.amount <= 0) return "invalid";
+    ok = orderGather(u, n, false);
+  } else if (d.kind === "build") {
+    const b = findBuildingById(d.buildingId);
+    if (!b || b.dead || !b.underConstruction || b.team !== u.team || u.type !== "peon") return "invalid";
+    ok = orderBuild(u, b);
+  } else if (d.kind === "repair") {
+    const b = findBuildingById(d.buildingId);
+    if (!b || b.dead || b.underConstruction || b.hp >= b.maxHp || b.team !== u.team || u.type !== "peon") return "invalid";
+    ok = orderRepair(u, b);
+  } else {
+    return "invalid";
+  }
+  u.orderQueue = rest;
+  if (ok) return "ok";
+  if ((u.nextPathRetry || 0) > retryBefore) return "pathFail"; // setPath/stand exhaustion: backoff set
+  if (u.state !== "idle") return "ok"; // unit owns its own retry (defensive)
+  return "invalid";
 }
 /* Unified pathFailed retry (T2.6): backoff 1.5, 3, 6, 6s, max 4 retries,
    then the caller goes idle. retryCount counts failed retries so far. */
@@ -2180,10 +2293,18 @@ function updateUnit(u, dt) {
           // followPath verified the goal, but a replan may have nudged it:
           // never start chopping from beyond work range.
           if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node)) {
-            const p = nodeApproach(u, node);
-            if (p && setPath(u, p.x, p.y)) break; // stay in toNode, fresh free approach
-            u.state = "idle"; u.node = null; u.phase = null; u.path = null;
-            u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
+            // Reached the approach goal itself but the node is still out of
+            // work range: only possible when no in-range candidate exists
+            // (outer ring is at most workRange+4). Accept and harvest from
+            // here instead of re-deriving the same point forever.
+            const reachedGoal = u.goalX != null && u.goalY != null &&
+              dist(u.x, u.y, u.goalX, u.goalY) <= 12;
+            if (!reachedGoal) {
+              const p = nodeApproach(u, node);
+              if (p && setPath(u, p.x, p.y)) break; // stay in toNode, fresh free approach
+              u.state = "idle"; u.node = null; u.phase = null; u.path = null;
+              u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
+            }
           }
           // One harvester per tree: others wait in place instead of stealing loads.
           // Occupancy counts both harvest and toNode (GATH-2).
@@ -2383,6 +2504,32 @@ function updateUnit(u, dt) {
       break; }
     case "idle": {
       if (u.hold) break;
+      // T6.3: queued Shift orders first (hold already breaks above; the
+      // backoff guard means a pathFailed unit does not burn a descriptor).
+      // "ok" issues and stops; "pathFail" for gather/build/repair requeues
+      // unconditionally and forces idle (backoff-gated retry via
+      // nextPathRetry, not burned — orderGather's setPath failure leaves
+      // state="gather", so an idle-only guard would drop it), and stops
+      // without touching the next descriptor; "pathFail" for
+      // move/attackMove keeps the unit non-idle for its own T2.6 retry and
+      // is not requeued; "invalid" drops and continues to the next one.
+      let queueHandled = false;
+      if (u.orderQueue && u.orderQueue.length && elapsed >= (u.nextPathRetry || 0)) {
+        while (u.orderQueue.length && elapsed >= (u.nextPathRetry || 0)) {
+          const d = u.orderQueue.shift();
+          const r = dispatchOrder(u, d);
+          if (r === "pathFail") {
+            if (d.kind === "gather" || d.kind === "build" || d.kind === "repair") {
+              u.orderQueue.unshift(d);
+              u.state = "idle"; u.path = null; u.pathIndex = 0;
+            }
+            queueHandled = true; break;
+          }
+          if (r === "ok") { queueHandled = true; break; }
+          // "invalid": dropped; continue to the next descriptor.
+        }
+      }
+      if (queueHandled) break;
       // Return-to-goal (T2.10): separation can displace a just-arrived unit
       // 12-64px from its formation goal; re-path to the stored goal instead
       // of standing idle there. Only for move/attackMove goals, and never
@@ -4272,8 +4419,8 @@ function drawMinimap() {
   }
   if (fogExploredCanvas) mctx.drawImage(fogExploredCanvas, 0, 0, mini.width, mini.height); // fog last, same order as render()
   if (fogVisibleCanvas) mctx.drawImage(fogVisibleCanvas, 0, 0, mini.width, mini.height);
-  if (minimapPing && elapsed - minimapPing.t < 1.2) { // expanding ping ring
-    const k = (elapsed - minimapPing.t) / 1.2;
+  if (minimapPing && performance.now() - minimapPing.t < 1200) { // expanding ping ring, real time: works while paused
+    const k = (performance.now() - minimapPing.t) / 1200;
     mctx.strokeStyle = "rgba(255,217,77," + (1 - k).toFixed(2) + ")"; mctx.lineWidth = 2;
     mctx.beginPath(); mctx.arc(minimapPing.x * sx, minimapPing.y * sy, 4 + k * 14, 0, Math.PI*2); mctx.stroke();
   }
@@ -4445,6 +4592,12 @@ function updateHUD() {
     infoText.innerHTML = "Здоровье: <b>" + Math.floor(u.hp) + " / " + u.maxHp + "</b> · Урон: " +
       u.dmg + (u.ranged ? " (дальний бой)" : "") + "<br>Состояние: " + stateName(u) +
       (u.state === "gather" ? " · " + (u.node ? (u.node.kind === "mine" ? "шахта" : "дерево") : "") + (u.phase ? " (" + {toNode:"идёт добывать", harvest:"добывает", waitTree:"ждёт у дерева", toDeposit:"несёт груз"}[u.phase] + ")" : "") + (u.carry ? " · несёт: " + u.carry : "") : "");
+    // T6.3: queued Shift orders as an arrow chain plus one pip per order.
+    if (u.orderQueue && u.orderQueue.length) {
+      const qlabels = { move: "идти", attackMove: "движение с атакой", attack: "атаковать", gather: "добывать", build: "строить", repair: "ремонтировать", stop: "стоп", hold: "держать" };
+      infoQueue.innerHTML = "Очередь: " + u.orderQueue.map(d => "→ " + (qlabels[d.kind] || d.kind)).join(" ") +
+        '<br><span style="letter-spacing:4px;color:#ffd94d">' + u.orderQueue.map(() => "●").join("") + "</span>";
+    } else infoQueue.innerHTML = "";
   } else if (selected.length > 1) {
     infoName.textContent = "Выбрано юнитов: " + selected.length;
     hpWrap.style.display = "none";
@@ -4609,12 +4762,8 @@ function handleCommand(action) {
   if (act === "attackMove" && !unitOnlyNonOwn) setMode("attackMove");
   // Stop halts movement but a carrier keeps its load and its node (idle then
   // resumes delivery); a gatherer without a load just goes idle.
-  if (act === "stop") { clearModes(); ownUnits().forEach(u => {
-    // Carrier (gathering, or held via H which leaves state idle): keep load+node so idle resumes delivery.
-    if (u.carry > 0 && u.node) { clearOrderState(u, { keepLoad: true, keepNode: true }); u.state = "idle"; return; }
-    clearOrderState(u); u.state = "idle";
-  }); }
-  if (act === "hold") { clearModes(); ownUnits().forEach(u => { clearOrderState(u, { keepLoad: true, keepNode: true }); u.state = "idle"; u.hold = true; }); }
+  if (act === "stop") { clearModes(); ownUnits().forEach(doStop); }
+  if (act === "hold") { clearModes(); ownUnits().forEach(doHold); }
 }
 
 /* ============================== INPUT ============================== */
@@ -4623,6 +4772,8 @@ function resize() {
   W = window.innerWidth; H = window.innerHeight;
   canvas.width = W * DPR; canvas.height = H * DPR;
   canvas.style.width = W + "px"; canvas.style.height = H + "px";
+  if (!mouseSeen) { mouse.x = W / 2; mouse.y = H / 2; } // UI-2: centre until first mousemove
+  clampCamera(); // UI-16
 }
 window.addEventListener("resize", resize);
 canvas.addEventListener("contextmenu", e => e.preventDefault());
@@ -4634,11 +4785,20 @@ canvas.addEventListener("mousedown", e => {
     if (e.button === 0) { mouse.down = true; dragging = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY }; }
     return;
   }
-  if (e.button === 2) { handleRightClick(w); return; }
+  if (e.button === 2) { handleRightClick(w, e.shiftKey); return; }
   if (e.button !== 0) return;
   mouse.down = true;
   if (pendingAttackMove) {
-    ownUnits().forEach((u, i) => orderAttackMove(u, w.x, w.y, i, ownUnits().length));
+    if (e.shiftKey) { // T6.3: Shift+A-click executes when idle, else queues attackMove
+      let pathHintShown = false;
+      ownUnits().forEach(u => {
+        const r = attemptShiftOrder(u, { kind: "attackMove", x: w.x, y: w.y });
+        if (r === "pathFail" && !pathHintShown) { pathHintShown = true; showHint("Нет пути к цели."); }
+      });
+      clearModes(); return;
+    }
+    let pathHintShown = false;
+    ownUnits().forEach((u, i) => { if (!orderAttackMove(u, w.x, w.y, i, ownUnits().length) && !pathHintShown) { pathHintShown = true; showHint("Нет пути к цели."); } });
     clearModes(); return;
   }
   if (placement) {
@@ -4656,7 +4816,7 @@ canvas.addEventListener("mousedown", e => {
       if (peons.length) {
         let any = false; peons.forEach(u => { if (orderRepair(u, hit)) any = true; });
         if (!any) showHint("Не хватает ресурсов на ремонт.");
-      }
+      } else showHint("Нужен крестьянин для ремонта/стройки.");
     } else showHint("Ремонт: выберите повреждённое своё здание.");
     return;
   }
@@ -4664,11 +4824,30 @@ canvas.addEventListener("mousedown", e => {
 });
 window.addEventListener("mousemove", e => {
   mouse.x = e.clientX; mouse.y = e.clientY;
+  mouseSeen = true;
   const w = screenToWorld(e.clientX, e.clientY); mouse.wx = w.x; mouse.wy = w.y;
+  if (miniDrag) { // T6.2: drag-pan from the camera captured on mousedown
+    if (e.clientX !== miniDrag.cx0 || e.clientY !== miniDrag.cy0) miniDrag.moved = true;
+    const r = mini.getBoundingClientRect();
+    cam.x = miniDrag.camX0 + (e.clientX - miniDrag.cx0) / r.width * WORLD_W;
+    cam.y = miniDrag.camY0 + (e.clientY - miniDrag.cy0) / r.height * WORLD_H;
+    clampCamera();
+  }
   if (dragging) { dragging.x1 = e.clientX; dragging.y1 = e.clientY; }
 });
 window.addEventListener("mouseup", e => {
   mouse.down = false;
+  if (miniDrag && e.button === 0) {
+    const md = miniDrag; miniDrag = null;
+    if (!md.moved) { // single click: keep centring on the click point
+      const r = mini.getBoundingClientRect();
+      const wx = (e.clientX - r.left) / r.width * WORLD_W, wy = (e.clientY - r.top) / r.height * WORLD_H;
+      minimapPing = { x: wx, y: wy, t: performance.now() };
+      cam.x = wx - (W / cam.zoom) / 2; cam.y = wy - (H / cam.zoom) / 2; clampCamera();
+    }
+    return;
+  }
+  if (miniDrag) miniDrag = null;
   if (!dragging || e.button !== 0) { dragging = null; return; }
   const rect = { x1: Math.min(dragging.x0, dragging.x1), y1: Math.min(dragging.y0, dragging.y1),
                  x2: Math.max(dragging.x0, dragging.x1), y2: Math.max(dragging.y0, dragging.y1) };
@@ -4683,7 +4862,7 @@ window.addEventListener("mouseup", e => {
   }
   beep(620, .05, "sine", .05);
 });
-function handleRightClick(w) {
+function handleRightClick(w, shiftKey = false) {
   if (placement || repairMode) { clearModes(); return; }
   if (pendingAttackMove) clearModes(); // right-click is a normal order, not attackMove
   const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
@@ -4695,49 +4874,89 @@ function handleRightClick(w) {
       if (!free) { showHint("Невозможно поставить точку сбора здесь — нет свободного места."); return; }
       selB.rallyX = free.x; selB.rallyY = free.y;
       beep(560, .06); showHint("Точка сбора: " + Math.round(free.x) + ", " + Math.round(free.y));
-    }
+    } else showHint("Точка сбора задаётся только у Ратуши и Казарм."); // UI-15
     return;
   }
   const us = ownUnits();
   if (!us.length) return;
+  // UI-15: one path hint per group, not one per unit. T6.3: with Shift the
+  // same branch logic builds a by-id descriptor (executed immediately when
+  // idle, else queued); without Shift the order* calls run directly.
+  let pathHintShown = false;
+  const showPathHintOnce = () => { if (!pathHintShown) { pathHintShown = true; showHint("Нет пути к цели."); } };
+  const issueMove = (u, i) => {
+    if (shiftKey) {
+      const r = attemptShiftOrder(u, { kind: "move", x: w.x, y: w.y });
+      if (r === "pathFail") showPathHintOnce(); // immediate only; queued orders stay silent
+      return r;
+    }
+    const ok = orderMove(u, w.x, w.y, i, us.length); if (!ok) showPathHintOnce(); return ok;
+  };
+  const issueAttack = (u, target) => {
+    if (shiftKey) return attemptShiftOrder(u, { kind: "attack", targetId: target.id });
+    orderAttack(u, target); return true;
+  };
+  const issueGather = (u, node) => {
+    if (shiftKey) {
+      const r = attemptShiftOrder(u, { kind: "gather", nodeId: node.id });
+      if (r === "pathFail") showPathHintOnce(); // immediate only; queued orders stay silent
+      return r;
+    }
+    const ok = orderGather(u, node, false);
+    if (!ok && u.nextPathRetry > elapsed) showPathHintOnce(); // setPath/approach failure, not an invalid node
+    return ok;
+  };
   const enemy = pickEntityAt(w.x, w.y);
-  if (enemy && enemy.team === "red") { us.forEach(u => orderAttack(u, enemy)); beep(200, .06, "square", .05); return; }
+  if (enemy && enemy.team === "red") {
+    us.forEach(u => issueAttack(u, enemy));
+    beep(200, .06, "square", .05); return;
+  }
   if (enemy && enemy.kind === "mine") { // neutral mine: peons mine it, others attack it (WC2: attackable, very tough)
-    let any = false; us.filter(u => u.type === "peon").forEach(u => { if (orderGather(u, enemy, false)) any = true; });
+    let any = false; us.filter(u => u.type === "peon").forEach(u => { if (issueGather(u, enemy)) any = true; });
     if (!any && us.some(u => u.type === "peon")) showHint("Здесь нельзя добывать.");
-    us.filter(u => u.type !== "peon").forEach(u => orderAttack(u, enemy));
+    us.filter(u => u.type !== "peon").forEach(u => issueAttack(u, enemy));
     return;
   }
   if (enemy && enemy.kind === "tree") { // trees are chopped only, never attacked
-    let any = false; us.filter(u => u.type === "peon").forEach(u => { if (orderGather(u, enemy, false)) any = true; });
+    let any = false; us.filter(u => u.type === "peon").forEach(u => { if (issueGather(u, enemy)) any = true; });
     if (!any && us.some(u => u.type === "peon")) showHint("Здесь нельзя рубить.");
-    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
+    us.filter(u => u.type !== "peon").forEach((u, i) => issueMove(u, i));
     return;
   }
   const node = pickNodeAt(w.x, w.y);
   if (node) {
     const workers = us.filter(u => u.type === "peon");
-    let any = false; workers.forEach(u => { if (orderGather(u, node, false)) any = true; });
+    let any = false; workers.forEach(u => { if (issueGather(u, node)) any = true; });
     if (workers.length && !any) showHint("Здесь нельзя добывать.");
-    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
+    us.filter(u => u.type !== "peon").forEach((u, i) => issueMove(u, i));
     return;
   }
   const repairTarget = pickEntityAt(w.x, w.y);
   if (repairTarget && repairTarget.kind === "building" && repairTarget.team === "blue" &&
       !repairTarget.underConstruction && repairTarget.hp < repairTarget.maxHp) {
     let any = false, failed = false;
-    us.filter(u => u.type === "peon").forEach(u => { if (orderRepair(u, repairTarget)) any = true; else failed = true; });
-    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
-    if (failed && !any) showHint("Не хватает ресурсов на ремонт.");
+    const peons = us.filter(u => u.type === "peon");
+    if (!peons.length) showHint("Нужен крестьянин для ремонта/стройки."); // UI-15
+    peons.forEach(u => {
+      const r = shiftKey ? attemptShiftOrder(u, { kind: "repair", buildingId: repairTarget.id }) : orderRepair(u, repairTarget);
+      // attemptShiftOrder returns a tri-state ("ok"/"pathFail"/"invalid")
+      // or an enqueue boolean; only a genuine failure counts as `failed`.
+      const ok = r === true || r === "ok" || r === "pathFail";
+      if (ok) any = true; else failed = true;
+    });
+    us.filter(u => u.type !== "peon").forEach((u, i) => issueMove(u, i));
+    if (failed && !any && peons.length) showHint("Не хватает ресурсов на ремонт.");
     return;
   }
   const foundation = pickEntityAt(w.x, w.y);
   if (foundation && foundation.kind === "building" && foundation.underConstruction && foundation.team === "blue") {
-    us.filter(u => u.type === "peon").forEach(u => orderBuild(u, foundation));
-    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
+    const peons = us.filter(u => u.type === "peon");
+    if (!peons.length) showHint("Нужен крестьянин для ремонта/стройки."); // UI-15
+    peons.forEach(u => { if (shiftKey) attemptShiftOrder(u, { kind: "build", buildingId: foundation.id }); else orderBuild(u, foundation); });
+    us.filter(u => u.type !== "peon").forEach((u, i) => issueMove(u, i));
     return;
   }
-  us.forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
+  us.forEach((u, i) => issueMove(u, i));
 }
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
@@ -4753,10 +4972,11 @@ function clampCamera() {
   cam.y = vh >= WORLD_H ? (WORLD_H - vh)/2 : clamp(cam.y, 0, WORLD_H - vh);
 }
 mini.addEventListener("mousedown", e => {
+  if (e.button !== 0) return;
   const r = mini.getBoundingClientRect();
-  const wx = (e.clientX - r.left) / r.width * WORLD_W, wy = (e.clientY - r.top) / r.height * WORLD_H;
-  minimapPing = { x: wx, y: wy, t: elapsed };
-  cam.x = wx - (W / cam.zoom) / 2; cam.y = wy - (H / cam.zoom) / 2; clampCamera();
+  // T6.2: capture the start; drag-pan in global mousemove, single click
+  // (no movement) centres on mouseup. Ping is set on that single click.
+  miniDrag = { cx0: e.clientX, cy0: e.clientY, camX0: cam.x, camY0: cam.y, moved: false };
 });
 window.addEventListener("keydown", e => {
   keys[e.key.toLowerCase()] = true;
@@ -4769,7 +4989,11 @@ window.addEventListener("keydown", e => {
   if (e.ctrlKey && k === "a") { e.preventDefault(); clearModes(); selected = units.filter(u => u.team==="blue" && !u.dead); }
   if (k === "p") { togglePause(); return; }
   if (k === "m") { toggleSound(); return; }
-  if (e.shiftKey || e.ctrlKey) return; // Shift+S/Shift+H queue orders (Phase 6); Shift+A etc. are no-ops for now
+  if (e.shiftKey && !e.ctrlKey) { // T6.3: Shift+S / Shift+H queue stop/hold; Shift+A etc. are no-ops
+    if (k === "s" || k === "h") { const usShift = ownUnits(); if (usShift.length) usShift.forEach(u => attemptShiftOrder(u, { kind: k === "s" ? "stop" : "hold" })); }
+    return;
+  }
+  if (e.ctrlKey) return;
   const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
   const us = ownUnits();
   if (k === "s" && us.length) handleCommand("stop");
@@ -4792,12 +5016,13 @@ window.addEventListener("keydown", e => {
 });
 window.addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
 function updateCamera(dt) { // arrows + edge-scroll only (WASD are commands)
+  if (dragging) return; // UI-19: do not drift the drag-selection frame
   const spd = 900 / cam.zoom;
   if (keys["arrowup"]) cam.y -= spd * dt;
   if (keys["arrowdown"]) cam.y += spd * dt;
   if (keys["arrowleft"]) cam.x -= spd * dt;
   if (keys["arrowright"]) cam.x += spd * dt;
-  if (!mouse.down) {
+  if (!mouse.down && mouseSeen) {
     if (mouse.x < 8) cam.x -= spd * dt;
     if (mouse.x > W - 8) cam.x += spd * dt;
     if (mouse.y < 8) cam.y -= spd * dt;
@@ -4950,6 +5175,7 @@ window.__debug = function () {
     if (e.hold !== undefined) o.hold = e.hold;
     if (typeof e.carry === "number") o.carry = e.carry;
     if (e.autoLumber !== undefined) o.autoLumber = e.autoLumber;
+    if (Array.isArray(e.orderQueue)) o.orderQueue = e.orderQueue.map(d => ({ ...d }));
     if (typeof e.progress === "number" && e.kind === "building") o.progress = e.progress;
     if (e.node) o.node = { id: e.node.id, kind: e.node.kind };
     if (e.target) o.target = { id: e.target.id, kind: e.target.kind, team: e.target.team !== undefined ? e.target.team : null };
@@ -4979,8 +5205,10 @@ $("pauseBtn").addEventListener("click", togglePause);
 $("soundBtn").addEventListener("click", toggleSound);
 $("helpBtn").addEventListener("click", openHelp);
 $("idleBtn").addEventListener("click", () => {
+  // UI-13: same predicate as the updateHUD idle counter — ALL idle peons,
+  // hold-peons (state idle) included.
   const idle = units.filter(u => u.team==="blue" && u.type==="peon" && u.state==="idle" && !u.dead);
-  if (idle.length) selected = [idle[0]];
+  if (idle.length) selected = idle.slice();
 });
 document.querySelector("#commands").addEventListener("click", e => {
   if (paused) return;
