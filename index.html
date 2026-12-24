@@ -248,6 +248,7 @@ let gameRunning = false, paused = false, gameOver = false, elapsed = 0;
 let soundOn = true, audioCtx = null;
 let helpPaused = false; // true when the help overlay paused a running game (resume on Играть)
 let entityId = 1;
+let deadDirty = false; // TECH-17: set when anything becomes dead; loop compacts only when set
 let groundCanvas = null;
 let decor = [];          // non-collidable shrubs/pines, drawn but never picked or blocked on
 let props = [];          // barrels, carts, flags, torches, fences (visual) and solid boulders
@@ -320,6 +321,85 @@ function buildTreeIndex() {
   for (const t of trees) { const k = Math.floor(t.x / 64) + "," + Math.floor(t.y / 64);
     if (!treeIndex.has(k)) treeIndex.set(k, []); treeIndex.get(k).push(t); }
 }
+/* Props bucket index (T2.8/T2.11), built ONCE in generateProps (props are
+   never removed afterwards). Point props live in their 64px bucket; a fence
+   segment lives in every bucket its bounding box touches (expanded by 16px),
+   so a query covering the point/segment finds it regardless of length. */
+let propIndex = null;
+function buildPropIndex() {
+  propIndex = new Map();
+  const push = (p, bx, by) => { const k = bx + "," + by;
+    if (!propIndex.has(k)) propIndex.set(k, []); propIndex.get(k).push(p); };
+  for (const p of props) {
+    if (p.kind === "fence") {
+      for (let by = Math.floor((Math.min(p.y1, p.y2) - 16) / 64); by <= Math.floor((Math.max(p.y1, p.y2) + 16) / 64); by++)
+        for (let bx = Math.floor((Math.min(p.x1, p.x2) - 16) / 64); bx <= Math.floor((Math.max(p.x1, p.x2) + 16) / 64); bx++) push(p, bx, by);
+    } else push(p, Math.floor(p.x / 64), Math.floor(p.y / 64));
+  }
+}
+/* Trees whose centres lie within `reach` of (x,y) — bucket query only. */
+function treesNear(x, y, reach) {
+  if (!treeIndex) buildTreeIndex();
+  const out = [];
+  for (let by = Math.floor((y - reach) / 64); by <= Math.floor((y + reach) / 64); by++)
+    for (let bx = Math.floor((x - reach) / 64); bx <= Math.floor((x + reach) / 64); bx++) {
+      const bucket = treeIndex.get(bx + "," + by); if (bucket) out.push(...bucket);
+    }
+  return out;
+}
+/* Props whose bucket intersects the rect inflated by `pad` (de-duplicated:
+   a fence may be stored in several buckets). */
+function propsInRect(minX, minY, maxX, maxY, pad) {
+  if (!propIndex) buildPropIndex();
+  const seen = new Set(), out = [];
+  for (let by = Math.floor((minY - pad) / 64); by <= Math.floor((maxY + pad) / 64); by++)
+    for (let bx = Math.floor((minX - pad) / 64); bx <= Math.floor((maxX + pad) / 64); bx++) {
+      const bucket = propIndex.get(bx + "," + by); if (!bucket) continue;
+      for (const p of bucket) if (!seen.has(p)) { seen.add(p); out.push(p); }
+    }
+  return out;
+}
+/* Props near a point: every prop that could block within `reach` of (x,y). */
+function propsNear(x, y, reach) { return propsInRect(x - reach, y - reach, x + reach, y + reach, 0); }
+const FENCE_HW = 4; // half-width of a fence segment for collision (T2.11)
+/* Does prop `p` block point (x,y) at clearance `clear`? Circles use p.r,
+   fences use segment distance + FENCE_HW; decor (flag/torch/decor) never
+   blocks. segPointDist is hoisted, so it may be referenced here. */
+function propBlocksPoint(p, x, y, clear) {
+  if (p.kind === "fence") return segPointDist(x, y, p.x1, p.y1, p.x2, p.y2) < FENCE_HW + clear;
+  return !!p.solid && dist(x, y, p.x, p.y) < p.r + clear;
+}
+/* Push point (px,py) out of a circle centred (cx,cy) to distance `min`.
+   d==0 (exactly on the centre) is resolved deterministically: try the 8
+   directions rotated by rotSeed, accepting the first whose candidate is
+   free at `checkClear`; fallback angle rotates with `pass`. */
+function circlePushPoint(px, py, cx, cy, min, rotSeed, pass, checkClear) {
+  const d = dist(px, py, cx, cy);
+  if (d > 0) { const a = Math.atan2(py - cy, px - cx); return { x: cx + Math.cos(a) * min, y: cy + Math.sin(a) * min }; }
+  for (let k = 0; k < 8; k++) {
+    const a = (((rotSeed % 8) + k) % 8) * Math.PI / 4;
+    const cand = { x: cx + Math.cos(a) * min, y: cy + Math.sin(a) * min };
+    if (!pointBlocked(cand.x, cand.y, checkClear)) return cand;
+  }
+  const a = (rotSeed % 8) * Math.PI / 4 + pass * Math.PI / 8;
+  return { x: cx + Math.cos(a) * min, y: cy + Math.sin(a) * min };
+}
+/* Push point (px,py) out of a fence segment to `min` from the segment.
+   On the segment (d==0) the same rotated 8-direction probe as circles is
+   used, falling back to the segment normal rotated by `pass`. */
+function fencePushPoint(px, py, p, min, rotSeed, pass, checkClear) {
+  const dx = p.x2 - p.x1, dy = p.y2 - p.y1, len2 = dx * dx + dy * dy;
+  const t = len2 ? clamp(((px - p.x1) * dx + (py - p.y1) * dy) / len2, 0, 1) : 0;
+  const cx = p.x1 + dx * t, cy = p.y1 + dy * t, d = dist(px, py, cx, cy);
+  if (d > 0.001) return { x: cx + (px - cx) / d * min, y: cy + (py - cy) / d * min };
+  for (let k = 0; k < 8; k++) {
+    const a = (((rotSeed % 8) + k) % 8) * Math.PI / 4;
+    const cand = { x: px + Math.cos(a) * min, y: py + Math.sin(a) * min };
+    if (!pointBlocked(cand.x, cand.y, checkClear)) return cand;
+  }
+  const a = Math.atan2(dy, dx) + Math.PI / 2 + pass * Math.PI / 8;
+  return { x: px + Math.cos(a) * min, y: py + Math.sin(a) * min };
+}
 /* Is (x,y) inside an obstacle inflated by `clear`? Tree scan uses the bucket
    index (only the 3x3 buckets around the point), so denser forests do not
    make every pathfinding sample an O(n) scan of the whole map. */
@@ -333,10 +413,10 @@ function pointBlocked(x, y, clear) {
   for (let by = Math.floor((y - reach) / 64); by <= Math.floor((y + reach) / 64); by++)
     for (let bx = Math.floor((x - reach) / 64); bx <= Math.floor((x + reach) / 64); bx++) {
       const bucket = treeIndex.get(bx + "," + by); if (!bucket) continue;
-      for (const t of bucket) if (!t.dead && !t.falling && dist(x, y, t.x, t.y) < reach) return true;
+      for (const t of bucket) if (!t.dead && dist(x, y, t.x, t.y) < reach) return true;
     }
   for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < MINE_R + clear) return true;
-  for (const p of props) if (p.solid && dist(x, y, p.x, p.y) < p.r + clear) return true;
+  for (const p of propsNear(x, y, 24 + clear)) if (propBlocksPoint(p, x, y, clear)) return true;
   return false;
 }
 /* Distance from a point to a building rectangle (0 when inside). */
@@ -356,49 +436,105 @@ function standPointForRect(b, fx, fy, pad) {
   }
   return { x: clamp(fx, x1, x2), y: clamp(fy, y1, y2) };
 }
-/* Push a destination out of any obstacle so a path never ends inside one. */
+/* Push a destination out of any obstacle so a path never ends inside one.
+   Iterative (T2.8): 4 passes, clamp after each, building push computed from
+   the CURRENT candidate point (not u.x/u.y), trees/props re-queried from the
+   buckets on every pass. d==0 rotates by a hash of the original click.
+   Final gate: !pointBlocked at radius+2 and rectDist >= radius+10 to every
+   building; otherwise a ring fallback (8/16/24/32 x 8 angles, nearest free). */
 function sanitizeDestination(u, x, y) {
-  x = clamp(x, u.radius + 2, WORLD_W - u.radius - 2);
-  y = clamp(y, u.radius + 2, WORLD_H - u.radius - 2);
-  for (const b of buildings) if (!b.dead && rectDist(x, y, b) < u.radius + 10) {
-    const p = standPointForRect(b, u.x, u.y, u.radius + 10); x = p.x; y = p.y;
+  const ox = x, oy = y;
+  const clickHash = (((Math.round(ox) + Math.round(oy)) % 8) + 8) % 8;
+  const clampXY = () => { x = clamp(x, u.radius + 2, WORLD_W - u.radius - 2); y = clamp(y, u.radius + 2, WORLD_H - u.radius - 2); };
+  clampXY();
+  for (let pass = 0; pass < 4; pass++) {
+    for (const b of buildings) if (!b.dead && rectDist(x, y, b) < u.radius + 10) {
+      const p = standPointForRect(b, x, y, u.radius + 10); x = p.x; y = p.y;
+    }
+    for (const t of treesNear(x, y, TREE_R + u.radius + 6)) if (!t.dead && dist(x, y, t.x, t.y) < TREE_R + u.radius + 6) {
+      const np = circlePushPoint(x, y, t.x, t.y, TREE_R + u.radius + 6, clickHash, pass, u.radius + 2); x = np.x; y = np.y;
+    }
+    for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < MINE_R + u.radius + 6) {
+      const np = circlePushPoint(x, y, m.x, m.y, MINE_R + u.radius + 6, clickHash, pass, u.radius + 2); x = np.x; y = np.y;
+    }
+    for (const p of propsNear(x, y, 40)) {
+      if (p.kind === "fence") {
+        if (segPointDist(x, y, p.x1, p.y1, p.x2, p.y2) < FENCE_HW + u.radius + 6) {
+          const np = fencePushPoint(x, y, p, FENCE_HW + u.radius + 6, clickHash, pass, u.radius + 2); x = np.x; y = np.y;
+        }
+      } else if (p.solid && dist(x, y, p.x, p.y) < p.r + u.radius + 6) {
+        const np = circlePushPoint(x, y, p.x, p.y, p.r + u.radius + 6, clickHash, pass, u.radius + 2); x = np.x; y = np.y;
+      }
+    }
+    clampXY();
   }
-  for (const t of trees) if (!t.dead && !t.falling) { const d = dist(x, y, t.x, t.y);
-    if (d < TREE_R + u.radius + 6) { const a = d > 0 ? Math.atan2(y - t.y, x - t.x) : 0;
-      x = t.x + Math.cos(a) * (TREE_R + u.radius + 6); y = t.y + Math.sin(a) * (TREE_R + u.radius + 6); } }
-  for (const m of mines) if (!m.dead) { const d = dist(x, y, m.x, m.y);
-    if (d < MINE_R + u.radius + 6) { const a = d > 0 ? Math.atan2(y - m.y, x - m.x) : 0;
-      x = m.x + Math.cos(a) * (MINE_R + u.radius + 6); y = m.y + Math.sin(a) * (MINE_R + u.radius + 6); } }
-  for (const p of props) if (p.solid) { const d = dist(x, y, p.x, p.y);
-    if (d < p.r + u.radius + 6) { const a = d > 0 ? Math.atan2(y - p.y, x - p.x) : 0;
-      x = p.x + Math.cos(a) * (p.r + u.radius + 6); y = p.y + Math.sin(a) * (p.r + u.radius + 6); } }
-  return { x: clamp(x, u.radius + 2, WORLD_W - u.radius - 2), y: clamp(y, u.radius + 2, WORLD_H - u.radius - 2) };
+  const finalFree = (cx, cy) => !pointBlocked(cx, cy, u.radius + 2) &&
+    buildings.every(b => b.dead || rectDist(cx, cy, b) >= u.radius + 10);
+  if (finalFree(x, y)) return { x, y };
+  let best = null, bd = Infinity;
+  for (const r of [8, 16, 24, 32]) for (let k = 0; k < 8; k++) {
+    const cand = { x: clamp(ox + Math.cos(k * Math.PI / 4) * r, u.radius + 2, WORLD_W - u.radius - 2),
+                   y: clamp(oy + Math.sin(k * Math.PI / 4) * r, u.radius + 2, WORLD_H - u.radius - 2) };
+    if (!finalFree(cand.x, cand.y)) continue;
+    const d = dist(ox, oy, cand.x, cand.y); if (d < bd) { bd = d; best = cand; }
+  }
+  return best || { x, y };
 }
 /* Continuous collision resolution: push the unit centre out of every
-   obstacle (rectangles by nearest edge, circles radially). Last guard
-   against penetration after any movement, separation or spawn. */
+   obstacle (rectangles by nearest edge, circles radially, fences along the
+   segment normal). Last guard against penetration after any movement,
+   separation or spawn. Iterative (T2.8): up to 4 passes over
+   buildings -> trees (treesNear) -> mines -> props (propsNear), re-queried
+   each pass because the position changes; convergence is a pass with
+   < 0.01px shift. Non-convergence after the 3rd pass triggers an escape
+   probe (8 directions from the ORIGINAL position, first !pointBlocked);
+   if none is free the last position is kept. */
 function resolveCollision(u) {
+  if (u.dead) return;
+  const origX = u.x, origY = u.y;
   u.x = clamp(u.x, u.radius, WORLD_W - u.radius);
   u.y = clamp(u.y, u.radius, WORLD_H - u.radius);
-  for (const b of buildings) if (!b.dead) {
-    const pad = u.radius + 2;
-    if (u.x > b.x - b.w/2 - pad && u.x < b.x + b.w/2 + pad &&
-        u.y > b.y - b.h/2 - pad && u.y < b.y + b.h/2 + pad) {
-      const pens = [[u.x - (b.x - b.w/2 - pad), -1, 0], [(b.x + b.w/2 + pad) - u.x, 1, 0],
-                    [u.y - (b.y - b.h/2 - pad), 0, -1], [(b.y + b.h/2 + pad) - u.y, 0, 1]];
-      pens.sort((a, c) => a[0] - c[0]);
-      u.x += pens[0][1] * pens[0][0]; u.y += pens[0][2] * pens[0][0];
+  for (let pass = 0; pass < 4; pass++) {
+    const sx = u.x, sy = u.y;
+    for (const b of buildings) if (!b.dead) {
+      const pad = u.radius + 2;
+      if (u.x > b.x - b.w/2 - pad && u.x < b.x + b.w/2 + pad &&
+          u.y > b.y - b.h/2 - pad && u.y < b.y + b.h/2 + pad) {
+        const pens = [[u.x - (b.x - b.w/2 - pad), -1, 0], [(b.x + b.w/2 + pad) - u.x, 1, 0],
+                      [u.y - (b.y - b.h/2 - pad), 0, -1], [(b.y + b.h/2 + pad) - u.y, 0, 1]];
+        pens.sort((a, c) => a[0] - c[0]);
+        u.x += pens[0][1] * pens[0][0]; u.y += pens[0][2] * pens[0][0];
+      }
+    }
+    for (const t of treesNear(u.x, u.y, TREE_R + u.radius + 2)) if (!t.dead && dist(u.x, u.y, t.x, t.y) < TREE_R + u.radius + 2) {
+      const np = circlePushPoint(u.x, u.y, t.x, t.y, TREE_R + u.radius + 2, u.id, pass, u.radius + 2); u.x = np.x; u.y = np.y;
+    }
+    for (const m of mines) if (!m.dead && dist(u.x, u.y, m.x, m.y) < MINE_R + u.radius + 2) {
+      const np = circlePushPoint(u.x, u.y, m.x, m.y, MINE_R + u.radius + 2, u.id, pass, u.radius + 2); u.x = np.x; u.y = np.y;
+    }
+    for (const p of propsNear(u.x, u.y, 40)) {
+      if (p.kind === "fence") {
+        if (segPointDist(u.x, u.y, p.x1, p.y1, p.x2, p.y2) < FENCE_HW + u.radius + 2) {
+          const np = fencePushPoint(u.x, u.y, p, FENCE_HW + u.radius + 2, u.id, pass, u.radius + 2); u.x = np.x; u.y = np.y;
+        }
+      } else if (p.solid && dist(u.x, u.y, p.x, p.y) < p.r + u.radius + 2) {
+        const np = circlePushPoint(u.x, u.y, p.x, p.y, p.r + u.radius + 2, u.id, pass, u.radius + 2); u.x = np.x; u.y = np.y;
+      }
+    }
+    u.x = clamp(u.x, u.radius, WORLD_W - u.radius);
+    u.y = clamp(u.y, u.radius, WORLD_H - u.radius);
+    if (dist(sx, sy, u.x, u.y) < 0.01) return;
+    if (pass === 2) { // non-convergence after the 3rd pass: escape probe from ORIGINAL
+      const step = Math.max(28, u.radius + 20);
+      for (let k = 0; k < 8; k++) {
+        const candX = origX + Math.cos(k * Math.PI / 4) * step, candY = origY + Math.sin(k * Math.PI / 4) * step;
+        if (!pointBlocked(candX, candY, u.radius + 2)) {
+          u.x = clamp(candX, u.radius, WORLD_W - u.radius); u.y = clamp(candY, u.radius, WORLD_H - u.radius); return;
+        }
+      }
+      // No escape: keep the last position and fall through to the 4th pass.
     }
   }
-  for (const t of trees) if (!t.dead && !t.falling) { const d = dist(u.x, u.y, t.x, t.y), min = TREE_R + u.radius + 2;
-    if (d < min) { const a = d > 0 ? Math.atan2(u.y - t.y, u.x - t.x) : 0;
-      u.x = t.x + Math.cos(a) * min; u.y = t.y + Math.sin(a) * min; } }
-  for (const m of mines) if (!m.dead) { const d = dist(u.x, u.y, m.x, m.y), min = MINE_R + u.radius + 2;
-    if (d < min) { const a = d > 0 ? Math.atan2(u.y - m.y, u.x - m.x) : 0;
-      u.x = m.x + Math.cos(a) * min; u.y = m.y + Math.sin(a) * min; } }
-  for (const p of props) if (p.solid) { const d = dist(u.x, u.y, p.x, p.y), min = p.r + u.radius + 2;
-    if (d < min) { const a = d > 0 ? Math.atan2(u.y - p.y, u.x - p.x) : 0;
-      u.x = p.x + Math.cos(a) * min; u.y = p.y + Math.sin(a) * min; } }
 }
 /* Exact segment clearance: true when the whole segment keeps `clear` from
    every obstacle. Sampling missed corner clips (a segment could pass within
@@ -439,10 +575,13 @@ function segmentFree(x1, y1, x2, y2, clear) {
   for (let by = Math.floor((Math.min(y1, y2) - reach) / 64); by <= Math.floor((Math.max(y1, y2) + reach) / 64); by++)
     for (let bx = Math.floor((Math.min(x1, x2) - reach) / 64); bx <= Math.floor((Math.max(x1, x2) + reach) / 64); bx++) {
       const bucket = treeIndex.get(bx + "," + by); if (!bucket) continue;
-      for (const t of bucket) if (!t.dead && !t.falling && segPointDist(t.x, t.y, x1, y1, x2, y2) < reach) return false;
+      for (const t of bucket) if (!t.dead && segPointDist(t.x, t.y, x1, y1, x2, y2) < reach) return false;
     }
   for (const m of mines) if (!m.dead && segPointDist(m.x, m.y, x1, y1, x2, y2) < MINE_R + clear) return false;
-  for (const p of props) if (p.solid && segPointDist(p.x, p.y, x1, y1, x2, y2) < p.r + clear) return false;
+  for (const p of propsInRect(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2), 24 + clear)) {
+    if (p.kind === "fence") { if (segSegDist(x1, y1, x2, y2, p.x1, p.y1, p.x2, p.y2) < FENCE_HW + clear) return false; }
+    else if (p.solid && segPointDist(p.x, p.y, x1, y1, x2, y2) < p.r + clear) return false;
+  }
   return true;
 }
 /* Grid-only blocked test: a tree blocks only its TRUNK (TREE_R + 8), not the
@@ -450,6 +589,11 @@ function segmentFree(x1, y1, x2, y2, clear) {
    becomes a sealed wall of blocked cells and interior trees are unreachable;
    at trunk clearance the gaps between trees stay routable, as in WC3 where
    you walk between trunks. Buildings/mines/props keep the full clearance. */
+/* INVARIANT (T2.5): the grid is only a router. Its TREE_R + 8 reach is
+   deliberately looser than segmentFree/pointBlocked (TREE_R + clear, 30-34px);
+   string-pull falls back to cell centres when a shortcut is not verified free,
+   and followPath slides along obstacles for those short steps. Do not "fix"
+   gridBlocked to the continuous clearance — groves would seal shut. */
 function gridBlocked(x, y) {
   if (x < GRID_CLEAR || y < GRID_CLEAR || x > WORLD_W - GRID_CLEAR || y > WORLD_H - GRID_CLEAR) return true;
   for (const b of buildings) if (!b.dead &&
@@ -460,10 +604,10 @@ function gridBlocked(x, y) {
   for (let by = Math.floor((y - reach) / 64); by <= Math.floor((y + reach) / 64); by++)
     for (let bx = Math.floor((x - reach) / 64); bx <= Math.floor((x + reach) / 64); bx++) {
       const bucket = treeIndex.get(bx + "," + by); if (!bucket) continue;
-      for (const t of bucket) if (!t.dead && !t.falling && dist(x, y, t.x, t.y) < reach) return true;
+      for (const t of bucket) if (!t.dead && dist(x, y, t.x, t.y) < reach) return true;
     }
   for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < MINE_R + GRID_CLEAR) return true;
-  for (const p of props) if (p.solid && dist(x, y, p.x, p.y) < p.r + GRID_CLEAR) return true;
+  for (const p of propsNear(x, y, 24 + GRID_CLEAR)) if (propBlocksPoint(p, x, y, GRID_CLEAR)) return true;
   return false;
 }
 function rebuildBlockedGrid() {
@@ -478,17 +622,40 @@ function cellBlocked(cx, cy) {
   if (!blockedGrid || blockedGridVersion !== topologyVersion) rebuildBlockedGrid();
   return blockedGrid[cy * (WORLD_W / TILE) + cx] === 1;
 }
-/* Closest free cell by Euclidean distance (ring scan); null if none nearby. */
-function nearestFree(cx, cy) {
-  if (!cellBlocked(cx, cy)) return { cx, cy };
+/* Closest free cell by Euclidean distance (ring scan); null if none nearby.
+   A cell counts only when its centre is free BOTH on the routing grid and
+   under the continuous pointBlocked test at `clear` (T2.2), so the returned
+   cell centre is a legal stand point at unit clearance. `shifted` reports
+   whether the requested cell was moved, so callers know the goal changed. */
+function nearestFree(cx, cy, clear = GRID_CLEAR) {
+  const free = (x, y) => !cellBlocked(x, y) && !pointBlocked(x * TILE + TILE/2, y * TILE + TILE/2, clear);
+  if (free(cx, cy)) return { cx, cy, shifted: false };
   for (let r = 1; r <= 8; r++) {
     let best = null, bd = Infinity;
     for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) {
       if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
-      if (cellBlocked(cx + dx, cy + dy)) continue;
+      if (!free(cx + dx, cy + dy)) continue;
       const d = dx * dx + dy * dy; if (d < bd) { bd = d; best = { cx: cx + dx, cy: cy + dy }; }
     }
-    if (best) return best;
+    if (best) return { cx: best.cx, cy: best.cy, shifted: true };
+  }
+  return null;
+}
+/* Nearest free CONTINUOUS point (not a grid cell) to (x,y) at clearance
+   `clear`, by pointBlocked. Rings r = 8,16,24,32,48,64 (<= maxR) x 12
+   angles, nearest free wins. Returns {x,y} or null when nothing within
+   maxR is free. Used for rally validation and spawn fallbacks (T2.9). */
+function nearestFreePoint(x, y, clear, maxR = 80) {
+  if (!pointBlocked(x, y, clear)) return { x, y };
+  let best = null, bd = Infinity;
+  for (const r of [8, 16, 24, 32, 48, 64]) {
+    if (r > maxR) continue;
+    for (let k = 0; k < 12; k++) {
+      const cand = { x: x + Math.cos(k * Math.PI / 6) * r, y: y + Math.sin(k * Math.PI / 6) * r };
+      if (pointBlocked(cand.x, cand.y, clear)) continue;
+      const d = dist(x, y, cand.x, cand.y); if (d < bd) { bd = d; best = cand; }
+    }
+    if (best) return best; // rings ascend, so the first hit ring holds the nearest
   }
   return null;
 }
@@ -498,10 +665,11 @@ function nearestFree(cx, cy) {
    (see the expansion comment). */
 function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
   const avoidSet = avoidCells && avoidCells.length ? new Set(avoidCells.map(c => c.cx + "," + c.cy)) : null;
-  const start = nearestFree(Math.floor(sx / TILE), Math.floor(sy / TILE));
-  const goal = nearestFree(Math.floor(tx / TILE), Math.floor(ty / TILE));
+  const start = nearestFree(Math.floor(sx / TILE), Math.floor(sy / TILE), clear);
+  const goal = nearestFree(Math.floor(tx / TILE), Math.floor(ty / TILE), clear);
   if (!start || !goal) return null;
   const key = (x, y) => x + "," + y;
+  const startKey = key(start.cx, start.cy), goalKey = key(goal.cx, goal.cy);
   const gScore = new Map(), came = new Map(), closed = new Set();
   const h = (x, y) => { const dx = Math.abs(x - goal.cx), dy = Math.abs(y - goal.cy); return Math.max(dx, dy) + .41 * Math.min(dx, dy); };
   const heap = []; // binary heap by f
@@ -533,21 +701,21 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
         if (j < 0) j = i; // next cell centre: progress, resolveCollision guards
         smoothed.push(pts[j]); anchor = pts[j]; i = j + 1;
       }
-      // Final hop: append the exact destination whenever it is itself a legal
-      // stand point (free at unit-collision clearance). The previous rule
-      // dropped the destination whenever the last GRID_CLEAR segment was not
-      // free, leaving the path on a grid-cell centre and making followPath
-      // report arrival tens of pixels short of the goal (peasants "harvesting"
-      // air). Callers that need an exact stand point (node/deposit approaches)
-      // always pick a GRID_CLEAR-free point, so this hop is normally free too.
-      if (segmentFree(anchor.x, anchor.y, tx, ty, clear) || !smoothed.length)
-        smoothed.push({ x: tx, y: ty });
+      // Final hop (T2.2): append the exact destination ONLY when the segment
+      // to it is verified free at unit clearance. No bypass: an empty
+      // smoothed path plus a blocked segment is not a successful path.
+      // Otherwise the path ends on the nearestFree goal-cell centre, which
+      // nearestFree validated with pointBlocked — never inside an obstacle.
+      if (segmentFree(anchor.x, anchor.y, tx, ty, clear)) smoothed.push({ x: tx, y: ty });
+      if (!smoothed.length) return null;
       return smoothed;
     }
     for (const [dx, dy, cost] of DIRS) {
       const nx = cur.x + dx, ny = cur.y + dy;
       if (cellBlocked(nx, ny)) continue;
-      if (avoidSet && avoidSet.has(nx + "," + ny)) continue; // unit-local detour: last stall's waypoint cell
+      // Unit-local detour: last stall's waypoint cell — but never forbid the
+      // start or goal cell, or a replan toward the goal becomes impossible.
+      if (avoidSet && key(nx, ny) !== startKey && key(nx, ny) !== goalKey && avoidSet.has(key(nx, ny))) continue;
       if (dx && dy && (cellBlocked(cur.x + dx, cur.y) || cellBlocked(cur.x, cur.y + dy))) continue;
       // No per-step segment check here: a 40px step between cell centres can
       // pass near a trunk even when a route exists offset from the centres,
@@ -562,57 +730,295 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
   }
   return null; // unreachable: caller must handle, never a straight-line fallback
 }
+/* INVARIANT (T2.5): the grid is only a router — string-pull falls back to
+   cell centres and followPath slides, so setPath must not demand a
+   GRID_CLEAR-free final segment. A new order always clears the stale
+   avoidCell (detours belong to followPath only) and resets the replan
+   budget/cooldown before computing. */
 function setPath(unit, x, y) {
-  unit.path = findPath(unit.x, unit.y, x, y, unit.radius + 2,
-    unit.avoidCell && elapsed < unit.avoidUntil ? [unit.avoidCell] : null);
+  unit.avoidCell = null; unit.avoidCells = [];
+  unit.replanCooldown = 0;
+  unit.escaping = false; unit.escapeCooldown = 0; unit.stallReplanFailed = false;
+  unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
+  unit.path = findPath(unit.x, unit.y, x, y, unit.radius + 2, null);
   unit.pathIndex = 0; unit.goalX = x; unit.goalY = y;
-  unit.pathFailed = !unit.path; unit.stuckTime = 0; unit.lastWpDist = Infinity; unit.replanCount = 0;
+  unit.pathFailed = !unit.path; unit.stuckTime = 0; unit.wpStuckTime = 0; unit.lastWpDist = Infinity; unit.replanCount = 0;
+  unit.lastFollowX = unit.x; unit.lastFollowY = unit.y; // progress anchor for followPath
+  if (unit.path) {
+    unit.retryCount = 0; unit.nextPathRetry = 0;
+    unit.pathTopologyVersion = topologyVersion;
+  }
   return !unit.pathFailed;
 }
 /* Nearest collision-free point near (x,y) for a unit of this radius: used
    when a replan discovers the stored goal itself is now inside an obstacle
-   (e.g. a neighbour tree pushed the unit out of the approach point). */
+   (e.g. a neighbour tree pushed the unit out of the approach point).
+   Returns null when no probe is free (T2.2) — never the blocked input. */
 function nudgeGoalFree(u, x, y) {
   if (!pointBlocked(x, y, u.radius + 2)) return { x, y };
+  const cands = [];
   for (const r of [8, 16, 24, 32]) for (let k = 0; k < 8; k++) {
     const a = k * Math.PI / 4;
     const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
-    if (!pointBlocked(px, py, u.radius + 2)) return { x: px, y: py };
+    if (!pointBlocked(px, py, u.radius + 2)) cands.push({ x: px, y: py });
   }
-  return { x, y };
+  if (!cands.length) return null;
+  cands.sort((a, b) => dist(u.x, u.y, a.x, a.y) - dist(u.x, u.y, b.x, b.y));
+  return cands[0];
+}
+/* Shared replan helper (T2.1/T2.2). Tries the (nudged or overridden) goal,
+   then ring candidates around the goal — r = [16, 28, 40, 56], 8 angles on
+   the inner rings, 12 on the outer, validated by pointBlocked, nearest to
+   the unit first, at most 7 ring candidates after the primary (8 total).
+   Returns 'ok' | 'fail' | 'exhausted'.
+   replanCount counts FAILURES only: success resets it to 0 and clears
+   avoidCell; failure increments it and cools down 1.5s; the 4th attempt
+   (count already 3) exhausts into pathFailed. */
+function tryReplan(unit, opts = {}) {
+  if ((unit.replanCount || 0) >= 3) { unit.pathFailed = true; return 'exhausted'; }
+  const gx0 = opts.goalOverride ? opts.goalOverride.x : unit.goalX;
+  const gy0 = opts.goalOverride ? opts.goalOverride.y : unit.goalY;
+  if (gx0 == null || gy0 == null) { unit.pathFailed = true; return 'exhausted'; }
+  const avoidCells = opts.avoidCells || null;
+  const applySuccess = (g, np) => {
+    unit.path = np; unit.pathIndex = 0; unit.pathFailed = false;
+    unit.goalX = g.x; unit.goalY = g.y;
+    unit.replanCount = 0; unit.avoidCell = null; unit.replanCooldown = 1.0;
+    unit.escaping = false; unit.stallReplanFailed = false;
+    unit.pathTopologyVersion = topologyVersion;
+    return 'ok';
+  };
+  const primary = opts.goalOverride ? { x: gx0, y: gy0 } : nudgeGoalFree(unit, gx0, gy0);
+  const tried = new Set();
+  if (primary) {
+    tried.add(Math.round(primary.x) + "," + Math.round(primary.y));
+    const np = findPath(unit.x, unit.y, primary.x, primary.y, unit.radius + 2, avoidCells);
+    if (np) return applySuccess(primary, np);
+  }
+  const cands = [];
+  for (const r of [16, 28, 40, 56]) {
+    const nA = r <= 28 ? 8 : 12;
+    for (let k = 0; k < nA; k++) {
+      const a = k * Math.PI * 2 / nA;
+      const px = gx0 + Math.cos(a) * r, py = gy0 + Math.sin(a) * r;
+      if (pointBlocked(px, py, unit.radius + 2)) continue;
+      const ck = Math.round(px) + "," + Math.round(py);
+      if (tried.has(ck)) continue; tried.add(ck);
+      cands.push({ x: px, y: py });
+    }
+  }
+  cands.sort((a, b) => dist(unit.x, unit.y, a.x, a.y) - dist(unit.x, unit.y, b.x, b.y));
+  let attempts = 0;
+  for (const g of cands) {
+    if (attempts >= 7) break; // primary already spent one of the 8 total attempts
+    attempts++;
+    const np = findPath(unit.x, unit.y, g.x, g.y, unit.radius + 2, avoidCells);
+    if (np) return applySuccess(g, np);
+  }
+  unit.replanCount = (unit.replanCount || 0) + 1;
+  unit.replanCooldown = 1.5;
+  return 'fail';
+}
+/* Slide-probe freedom (T2.6): continuous clearance AND no other living unit
+   within the sum of radii, so sliding into a neighbour is not "free". */
+function probeFree(x, y, u) {
+  if (pointBlocked(x, y, u.radius + 2)) return false;
+  for (const o of units) if (o !== u && !o.dead && dist(x, y, o.x, o.y) < o.radius + u.radius) return false;
+  return true;
 }
 /* WC2: carrying goods slows a peon (speed 10 -> 7, -30%). */
 function effectiveSpeed(u) { return u.speed * (u.carry > 0 ? ECON.carrySpeed : 1); }
+/* Escape hatch for the dense-grove pocket: the unit is squeezed between
+   trunks (distances ~31/38/31px at footman clearance) so every grid-free
+   cell centre is continuously blocked and tryReplan keeps failing from
+   the same spot. nearestFreePoint() returns the unit's own spot when it
+   is technically free (pointBlocked is a strict <), so a ring search
+   over segment-free candidates with the largest obstacle margin is
+   needed to actually leave the pocket. Returns {x,y} or null. */
+function findEscapePoint(unit) {
+  const clear = unit.radius + 2;
+  const marginAt = (x, y) => {
+    let m = 999;
+    for (const t of treesNear(x, y, 90)) if (!t.dead)
+      m = Math.min(m, dist(x, y, t.x, t.y) - (TREE_R + clear));
+    for (const b of buildings) if (!b.dead) m = Math.min(m, rectDist(x, y, b) - clear);
+    for (const m2 of mines) if (!m2.dead) m = Math.min(m, dist(x, y, m2.x, m2.y) - (MINE_R + clear));
+    return m;
+  };
+  const curMargin = marginAt(unit.x, unit.y);
+  const esc = nearestFreePoint(unit.x, unit.y, clear, 70);
+  // Only trust the nearestFreePoint hit when it actually leaves the
+  // pocket: >= 16px away, segment-free, and with materially better
+  // clearance. A hit 8px away (or at the same margin) is a shuffle
+  // inside the same pocket, not an escape.
+  if (esc && dist(unit.x, unit.y, esc.x, esc.y) >= 16 &&
+      segmentFree(unit.x, unit.y, esc.x, esc.y, clear) &&
+      marginAt(esc.x, esc.y) > curMargin + 4) return esc;
+  let best = null, bestMargin = -Infinity, bestGoalDist = Infinity;
+  for (const r of [16, 24, 32, 48, 64]) for (let k = 0; k < 12; k++) {
+    const a = k * Math.PI / 6;
+    const cand = { x: unit.x + Math.cos(a) * r, y: unit.y + Math.sin(a) * r };
+    if (dist(unit.x, unit.y, cand.x, cand.y) < 16) continue;
+    if (pointBlocked(cand.x, cand.y, clear)) continue;
+    if (!segmentFree(unit.x, unit.y, cand.x, cand.y, clear)) continue;
+    const margin = marginAt(cand.x, cand.y);
+    if (margin < curMargin - 4) continue; // never escape into worse clearance
+    const gd = unit.goalX != null ? dist(cand.x, cand.y, unit.goalX, unit.goalY) : 0;
+    // Largest clearance wins; ties prefer the farther point (out of the
+    // pocket), then the one closer to the goal.
+    if (margin > bestMargin + 1e-9 ||
+        (Math.abs(margin - bestMargin) <= 1e-9 && best &&
+         (r > dist(unit.x, unit.y, best.x, best.y) + 1e-9 ||
+          (Math.abs(r - dist(unit.x, unit.y, best.x, best.y)) <= 1e-9 && gd < bestGoalDist)))) {
+      best = cand; bestMargin = margin; bestGoalDist = gd;
+    }
+  }
+  if (best) return best;
+  if (esc && dist(unit.x, unit.y, esc.x, esc.y) >= 8) return esc;
+  return null;
+}
+/* Replan toward the original goal after an escape, with the stalled
+   cells accumulated by detourAround — but fall back to an unfiltered
+   replan when the avoidCells seal the only corridor out (findPath
+   exempts only the shifted nearestFree start cell, not the unit's
+   own cell, so forbidding the adjacent stalled cell can make every
+   route null from the escape point). */
+function tryReplanAfterEscape(unit) {
+  const avoid = (Array.isArray(unit.avoidCells) && unit.avoidCells.length) ? unit.avoidCells.slice() : null;
+  if (avoid) {
+    const res = tryReplan(unit, { avoidCells: avoid });
+    if (res !== 'fail') return res;
+    return tryReplan(unit, { avoidCells: null });
+  }
+  return tryReplan(unit, { avoidCells: null });
+}
+/* Armed by a stall replan attempt (stall handling sets
+   unit.stallReplanFailed, on 'ok' as well as 'fail'): < 4px cumulative-anchor progress toward the
+   waypoint over 2.0s (wpStuckTime), no free direct segment to the goal,
+   at most one escape per 3s (u.escapeCooldown, an elapsed timestamp).
+   Sets a one-waypoint path to the escape point and preserves
+   goalX/goalY so the exhaustion branch replans toward the original
+   goal (with the accumulated avoidCells) once the escape point is
+   reached. Normal movement (proj > 6 refreshes the anchor) and combat
+   (followPath is not the mover) never satisfy the gates. */
+function tryEscape(unit, proj, stationary = false) {
+  if (unit.escaping || unit.goalX == null) return false;
+  if (elapsed < (unit.escapeCooldown || 0)) return false;
+  // Two ways to prove < 4px net progress over 2.0s: the cumulative-anchor
+  // wpStuckTime gate, or the escapeAnchor net-displacement gate (below) —
+  // the latter catches stall->replan('ok')->skip->direct-shortcut cycles
+  // that reset wpStuckTime every ~0.9s while the unit never leaves a
+  // 1-3px pocket (separation pushes it back after each phantom >6px
+  // projection, so wpStuckTime alone never reaches 2.0s there).
+  if (!stationary) {
+    if ((unit.wpStuckTime || 0) < 2.0) return false;
+    if (proj >= 4) return false;
+  }
+  if (segmentFree(unit.x, unit.y, unit.goalX, unit.goalY, unit.radius + 2)) return false;
+  const esc = findEscapePoint(unit);
+  if (!esc || dist(unit.x, unit.y, esc.x, esc.y) < 8) return false;
+  unit.path = [esc]; unit.pathIndex = 0;
+  unit.escaping = true; unit.escapeCooldown = elapsed + 3;
+  unit.stuckTime = 0; unit.wpStuckTime = 0; unit.lastWpDist = Infinity;
+  unit.lastFollowX = unit.x; unit.lastFollowY = unit.y;
+  unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
+  return true;
+}
 /* Follow path; returns true only when the stored GOAL is actually reached
    (within 12px) or the path failed (check unit.pathFailed). Path exhaustion
    alone is NOT arrival: a string-pulled path may end on a grid-cell centre
    short of the goal, and callers (harvest / deposit) must not act from afar.
-   On a stall, replans with a goal nudged out of any obstacle; after two
+   On a stall or exhaustion, replans via tryReplan (T2.1/T2.2); after three
    failed replans the path is marked failed so the caller can retry later
-   instead of pushing against the same tree forever. */
+   instead of pushing against the same tree forever. A path whose
+   pathTopologyVersion differs from the current topologyVersion is stale:
+   it is discarded without consuming replan budget and callers re-derive
+   their stand/approach point (T2.3). */
 function followPath(unit, dt) {
+  if (unit.path && unit.pathTopologyVersion !== topologyVersion) {
+    unit.path = null; unit.pathFailed = false; unit.replanCount = 0;
+    unit.avoidCell = null; unit.replanCooldown = 0; unit.escaping = false; unit.stallReplanFailed = false;
+    unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
+    return false;
+  }
   if (unit.pathFailed) return true;
   if (!unit.path || unit.pathIndex >= unit.path.length) {
-    if (unit.goalX != null && dist(unit.x, unit.y, unit.goalX, unit.goalY) <= 12) return true;
+    if (unit.goalX != null && dist(unit.x, unit.y, unit.goalX, unit.goalY) <= 12) { unit.retryCount = 0; return true; }
+    if (unit.escaping) { // arrived at the escape point: replan to the
+      // original goal with the stalled cells accumulated by detourAround.
+      // A failed replan here counts toward the T2.6 retry budget; after
+      // 4 such failures pathFailed hands over to nextPathRetry backoff.
+      if (unit.goalX != null && tryDirectShortcut(unit)) return false;
+      unit.replanCooldown = Math.max(0, (unit.replanCooldown || 0) - dt);
+      if (unit.replanCooldown <= 0 && unit.goalX != null) {
+        const res = tryReplanAfterEscape(unit);
+        if (res === 'ok') { unit.escaping = false; unit.retryCount = 0; return false; }
+        if (res === 'exhausted') return true;
+        unit.retryCount = (unit.retryCount || 0) + 1;
+        // Hand over to attemptPathRetry's own 4-attempt backoff: reset
+        // retryCount here, otherwise attemptPathRetry sees >= 4 at entry
+        // and returns false immediately, skipping the 1.5/3/6/6s retries.
+        if (unit.retryCount >= 4) { unit.pathFailed = true; unit.retryCount = 0; return true; }
+      }
+      return false;
+    }
     // Path ran out short of the goal (string-pull stopped at a cell centre):
-    // replan from here instead of idling on the spot.
+    // replan from here instead of idling on the spot. Detour around the
+    // last waypoint (detourAround itself never forbids the goal cell).
+    const lastWp = unit.path && unit.path.length ? unit.path[unit.path.length - 1] : null;
+    // Direct-segment shortcut before any avoidCells detour: a free straight
+    // segment to the final goal must not be replaced by a detour away from it.
+    if (unit.goalX != null && tryDirectShortcut(unit)) return false;
     unit.replanCooldown = Math.max(0, (unit.replanCooldown || 0) - dt);
     if (unit.replanCooldown <= 0 && unit.goalX != null) {
-      unit.replanCooldown = 1.5;
-      if ((unit.replanCount || 0) >= 2) { unit.pathFailed = true; return true; }
-      unit.replanCount = (unit.replanCount || 0) + 1;
-      const g = nudgeGoalFree(unit, unit.goalX, unit.goalY);
-      const np = findPath(unit.x, unit.y, g.x, g.y, unit.radius + 2);
-      if (np) { unit.path = np; unit.pathIndex = 0; unit.pathFailed = false; unit.goalX = g.x; unit.goalY = g.y; }
+      const res = tryReplan(unit, { avoidCells: lastWp ? detourAround(unit, lastWp) : null });
+      if (res === 'exhausted') return true;
+      // Arm the escape gate here too: the d<20 skip above pre-empts the
+      // stall block for near-waypoint jams, so this exhaustion replan is
+      // the only replan attempt in that loop. The stationary gate (next
+      // frames, before the skip) still requires 2.0s of <4px net progress.
+      unit.stallReplanFailed = true;
     }
     return false;
   }
   // helper: forbid the cell of the waypoint the unit is stalled on, so the
   // next replan routes around the impassable gap instead of repeating it.
+  // Accumulate up to 3 distinct stalled cells: forbidding only the current
+  // one makes A* ping-pong between two grid-free cell centres flanking a
+  // single trunk (grid reach 24 < continuous 31), each replan's easy first
+  // waypoint clearing wpStuckTime before the skip can fire. Forbidding
+  // both forces a route around the trunk row. Never forbid the goal cell
+  // itself — that is a blocked-goal problem for tryReplan's ring
+  // candidates, not an avoidable waypoint (T2.1).
   function detourAround(unit, wp) {
-    unit.avoidCell = { cx: Math.floor(wp.x / TILE), cy: Math.floor(wp.y / TILE) };
+    const cell = { cx: Math.floor(wp.x / TILE), cy: Math.floor(wp.y / TILE) };
+    if (unit.goalX != null && cell.cx === Math.floor(unit.goalX / TILE) && cell.cy === Math.floor(unit.goalY / TILE)) return null;
+    unit.avoidCell = cell;
     unit.avoidUntil = elapsed + 6;
-    return [unit.avoidCell];
+    if (!Array.isArray(unit.avoidCells)) unit.avoidCells = [];
+    if (!unit.avoidCells.some(c => c.cx === cell.cx && c.cy === cell.cy)) {
+      unit.avoidCells.push(cell);
+      if (unit.avoidCells.length > 3) unit.avoidCells.shift();
+    }
+    return unit.avoidCells.slice();
+  }
+  // Direct-segment shortcut: when the straight segment from here to the
+  // final goal is verified free at unit clearance, replace the whole path
+  // with [goal] and head straight there. Never route this through
+  // avoidCells — a detour around a stale waypoint would move AWAY from a
+  // goal that is already reachable in a straight line.
+  function tryDirectShortcut(unit) {
+    if (unit.goalX == null) return false;
+    if (!segmentFree(unit.x, unit.y, unit.goalX, unit.goalY, unit.radius + 2)) return false;
+    unit.path = [{ x: unit.goalX, y: unit.goalY }];
+    unit.pathIndex = 0;
+    unit.avoidCell = null;
+    unit.replanCount = 0;
+    unit.escaping = false; unit.stallReplanFailed = false; unit.retryCount = 0;
+    unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
+    unit.stuckTime = 0; unit.wpStuckTime = 0; unit.lastWpDist = Infinity;
+    unit.lastFollowX = unit.x; unit.lastFollowY = unit.y;
+    return true;
   }
   unit.replanCooldown = Math.max(0, (unit.replanCooldown || 0) - dt);
   const wp = unit.path[unit.pathIndex];
@@ -620,8 +1026,12 @@ function followPath(unit, dt) {
   // Skip a waypoint we are sliding past (collision pushes the unit tangentially
   // around a trunk while the cell-centre waypoint sits inside the collision
   // radius, so the 8px threshold alone can stall for seconds).
-  if (d < 8 || (unit.stuckTime > 0.5 && d < 20)) { unit.pathIndex++; unit.stuckTime = 0; unit.lastWpDist = Infinity;
-    return unit.pathIndex >= unit.path.length && unit.goalX != null && dist(unit.x, unit.y, unit.goalX, unit.goalY) <= 12; }
+  // escapeAnchor is deliberately NOT reset here: skipping a waypoint is
+  // not net progress, and clearing it would let a skip->exhaustion->
+  // direct-shortcut loop reset the 2.0s stationary gate forever.
+  if (d < 8 || (unit.stuckTime > 0.5 && d < 20)) { unit.pathIndex++; unit.stuckTime = 0; unit.lastWpDist = Infinity; unit.replanCount = 0; unit.stallReplanFailed = false; unit.lastFollowX = unit.x; unit.lastFollowY = unit.y;
+    if (unit.pathIndex >= unit.path.length && unit.goalX != null && dist(unit.x, unit.y, unit.goalX, unit.goalY) <= 12) { unit.retryCount = 0; return true; }
+    return false; }
   unit.angle = Math.atan2(wp.y - unit.y, wp.x - unit.x);
   const step = effectiveSpeed(unit) * dt, fromX = unit.x, fromY = unit.y;
   unit.x += Math.cos(unit.angle) * step;
@@ -637,29 +1047,122 @@ function followPath(unit, dt) {
     for (const s of [1, -1]) {
       const a = unit.angle + s * Math.PI / 2;
       const cx = unit.x + Math.cos(a) * step, cy = unit.y + Math.sin(a) * step;
-      if (pointBlocked(cx, cy, unit.radius + 2)) continue;
+      if (!probeFree(cx, cy, unit)) continue;
       const score = dist(cx, cy, wp.x, wp.y);
       if (!best || score < best.score - 1e-9 || (Math.abs(score - best.score) <= 1e-9 && s === (unit.slideDir || 0)))
         best = { s, cx, cy, score };
     }
     if (best) { unit.x = best.cx; unit.y = best.cy; unit.slideDir = best.s; resolveCollision(unit); }
   }
-  // Progress: compare the POST-move distance with the previous POST-move
-  // distance. The old code compared the pre-move `d` with the previous
-  // post-move distance — equal whenever the unit moves toward the waypoint
-  // — so stuckTime never reset, every unit replanned twice and parked
-  // mid-route. Threshold is relative to the step (at 120+ Hz a peon's step
-  // is <1px, so an absolute 1px threshold would flag normal movement).
+  // Progress toward the waypoint ONLY (not raw displacement): a sideways
+  // push from separateUnits (which runs after updateUnit) or a tangential
+  // slide moves the unit without advancing along the direction to the
+  // waypoint, so `disp` alone reset stuckTime/wpStuckTime and the skip /
+  // replan gates never fired. towardProgress requires the step's
+  // projection onto dirToWaypoint. The displacement is measured CUMULATIVELY
+  // from unit.lastFollowX/Y — the anchor, set at the last real advance and
+  // always BEFORE separateUnits/resolveCollision ran — not from `from`
+  // (post-separation) and not per frame: measuring from `from` hid
+  // separation pushback (each step registered progress while the unit was
+  // pushed back between frames), and a per-frame projection resets on a
+  // single random separation push eastward while a unit orbits a trunk
+  // whose waypoint cell-centre sits inside the trunk (d≈58, wpStuck stayed
+  // 0 for 40s+). The anchor refreshes only on a >=6px net advance toward
+  // the waypoint, so orbiting / sideways pushes never reset the timers.
+  const anchorX = unit.lastFollowX != null ? unit.lastFollowX : fromX;
+  const anchorY = unit.lastFollowY != null ? unit.lastFollowY : fromY;
+  const fromDist = dist(anchorX, anchorY, wp.x, wp.y);
+  const dirX = fromDist > 0 ? (wp.x - anchorX) / fromDist : 0;
+  const dirY = fromDist > 0 ? (wp.y - anchorY) / fromDist : 0;
+  const proj = (unit.x - anchorX) * dirX + (unit.y - anchorY) * dirY;
   const after = dist(unit.x, unit.y, wp.x, wp.y);
-  if (after < unit.lastWpDist - step * 0.5) { unit.stuckTime = 0; } else unit.stuckTime += dt;
+  // Projection ONLY: a distance gain alone does not count — the wall-slide
+  // probe deliberately picks a probe closer to the waypoint, and a
+  // separateUnits push after the previous frame can shrink `after` vs the
+  // pre-separation lastWpDist, both resetting the timers on pure orbiting.
+  const towardProgress = proj > 6;
+  // A >6px projection that separation / push-out then undoes is not real
+  // progress: keep the escape arm when the unit is still within 4px of its
+  // net-displacement anchor, otherwise the stationary gate below can never
+  // fire (arm cleared in the same frame it would check it).
+  if (towardProgress) { unit.stuckTime = 0; unit.wpStuckTime = 0; if (unit.escapeAnchorX == null || dist(unit.x, unit.y, unit.escapeAnchorX, unit.escapeAnchorY) >= 4) unit.stallReplanFailed = false; unit.lastFollowX = unit.x; unit.lastFollowY = unit.y; } else {
+    unit.stuckTime += dt; unit.wpStuckTime = (unit.wpStuckTime || 0) + dt;
+  }
   unit.lastWpDist = after;
-  if (unit.stuckTime > 0.9 && unit.replanCooldown <= 0 && unit.goalX != null) {
-    unit.stuckTime = 0; unit.lastWpDist = Infinity; unit.replanCooldown = 1.5;
-    if ((unit.replanCount || 0) >= 2) { unit.pathFailed = true; return true; }
-    unit.replanCount = (unit.replanCount || 0) + 1;
-    const g = nudgeGoalFree(unit, unit.goalX, unit.goalY);
-    const np = findPath(unit.x, unit.y, g.x, g.y, unit.radius + 2, detourAround(unit, wp));
-    if (np) { unit.path = np; unit.pathIndex = 0; unit.pathFailed = false; unit.goalX = g.x; unit.goalY = g.y; }
+  // Net-displacement stationary gate: escapeAnchor refreshes only on
+  // >= 4px Euclidean displacement from it (unlike lastFollowX/Y, which
+  // refreshes on a pre-separation > 6px projection that separation then
+  // undoes). >= 2.0s without that refresh means < 4px net progress.
+  if (unit.escapeAnchorX == null) {
+    unit.escapeAnchorX = unit.x; unit.escapeAnchorY = unit.y; unit.escapeAnchorSince = elapsed;
+  } else if (dist(unit.x, unit.y, unit.escapeAnchorX, unit.escapeAnchorY) >= 4) {
+    unit.escapeAnchorX = unit.x; unit.escapeAnchorY = unit.y; unit.escapeAnchorSince = elapsed;
+  }
+  const stationary = elapsed - (unit.escapeAnchorSince || 0) >= 2.0;
+  // Never escape from inside the arrival radius: the skip above would
+  // have idled the unit there, so escaping would move it away again.
+  if (!unit.escaping && unit.stallReplanFailed && stationary && unit.goalX != null &&
+      dist(unit.x, unit.y, unit.goalX, unit.goalY) > 12 &&
+      tryEscape(unit, proj, true)) return false;
+  // Escape before the widened skip below resets wpStuckTime: the stall
+  // gate (0.9s) fires before wpStuckTime reaches 2.0s, and the skip
+  // (1.0s / 2.5s) would otherwise wipe the 2.0s gate before the stall
+  // block ever sees it. Armed only by a failed tryReplan.
+  if (!unit.escaping && unit.stallReplanFailed && (unit.wpStuckTime || 0) >= 2.0 &&
+      !towardProgress && proj < 4 && unit.goalX != null && tryEscape(unit, proj)) return false;
+  // Widened skip (T2.10 group jam): wpStuckTime accumulates across failed
+  // replans (see stall handling below), so a unit orbiting a trunk-lined
+  // row at d≈50 is skipped after 2.5s even when after >= 40, not only
+  // near a waypoint. Skipping the final waypoint falls through to the
+  // exhaustion branch, which tries the direct-segment shortcut first.
+  if ((unit.wpStuckTime || 0) > 1.0 && !towardProgress && ((unit.wpStuckTime || 0) > 2.5 || after < 40)) {
+    unit.wpStuckTime = 0; unit.pathIndex++; unit.stuckTime = 0; unit.lastWpDist = Infinity; unit.replanCount = 0; unit.stallReplanFailed = false; unit.lastFollowX = unit.x; unit.lastFollowY = unit.y;
+    if (unit.pathIndex >= unit.path.length && unit.goalX != null && dist(unit.x, unit.y, unit.goalX, unit.goalY) <= 12) { unit.retryCount = 0; return true; }
+    return false;
+  }
+  if (unit.stuckTime > 0.9 && unit.goalX != null) {
+    // Direct-segment shortcut before any avoidCells detour (defect #2):
+    // a free straight segment to the final goal must not be replaced by a
+    // detour away from the goal.
+    if (tryDirectShortcut(unit)) return false;
+    if (unit.replanCooldown <= 0) {
+      if (unit.escaping) { // heading to the escape point: replan to the
+        // original goal with the preserved stalled cells, not around the
+        // escape point itself; failures count toward the retry budget.
+        const res = tryReplanAfterEscape(unit);
+        unit.stuckTime = 0;
+        if (res === 'ok') { unit.escaping = false; unit.retryCount = 0; unit.lastWpDist = Infinity; return false; }
+        if (res === 'exhausted') return true;
+        unit.retryCount = (unit.retryCount || 0) + 1;
+        // Same handover as the exhaustion branch above: reset so
+        // attemptPathRetry gets its own 4-attempt backoff budget.
+        if (unit.retryCount >= 4) { unit.pathFailed = true; unit.retryCount = 0; return true; }
+        return false;
+      }
+      const res = tryReplan(unit, { avoidCells: detourAround(unit, wp) });
+      unit.stuckTime = 0;
+      // Arm the escape gate on ANY stall replan, not only 'fail': an 'ok'
+      // replan whose first waypoint is skipped straight back to the same
+      // direct shortcut is the same cycle as a failure, just with a fresh
+      // path each time. The 2.0s stationary / wpStuck gates above still
+      // require proof of no net progress before escaping.
+      unit.stallReplanFailed = true;
+      if (res === 'ok') { unit.lastWpDist = Infinity; }
+      else if (res === 'fail') {
+        // after >= 40 keeps wpStuckTime alive past 2.0s until the skip
+        // fires, so the escape gate can be tried here too.
+        if (tryEscape(unit, proj)) return false;
+      }
+      // wpStuckTime and the progress anchor are deliberately NOT reset on
+      // 'ok' (nor on 'fail'): the stall gate (0.9s) fires before the skip
+      // gate (1.0s), and each replan's easy first waypoint would otherwise
+      // give 6px of progress and clear wpStuckTime, ping-ponging forever
+      // between two blocked cell-centres east of a trunk (A* grid reach
+      // 24 < continuous 31). Preserving both lets the skip above fire once
+      // the unit has made no net advance toward the stalling waypoint;
+      // a genuinely good new path resets them via towardProgress.
+      if (res === 'exhausted') return true;
+    }
   }
   return false;
 }
@@ -672,11 +1175,28 @@ function spawnUnit(type, team, x, y) {
     speed:d.speed, dmg:d.dmg, range:d.range, rate:d.rate, armor:d.armor,
     sight:d.sight, radius:d.radius, ranged:!!d.ranged,
     state:"idle", angle: rand(0, Math.PI*2), path:null, pathIndex:0, pathFailed:false,
-    goalX:null, goalY:null, stuckTime:0, lastWpDist:Infinity, replanCooldown:0, nextPathRetry:0, repathTimer:0,
+    goalX:null, goalY:null, goalState:null, stuckTime:0, lastWpDist:Infinity, replanCooldown:0, nextPathRetry:0, repathTimer:0,
     target:null, node:null, phase:null, harvestTimer:0, carry:0, fleeTimer:0, fleeFrom:null,
     attackTimer:0, buildTarget:null, repairTarget:null, attackStandX:0, attackStandY:0, dead:false, flash:0, hold:false,
-    autoLumber:false, avoidNodeId:0, avoidUntil:0, replanCount:0 };
-  units.push(u); resolveCollision(u); return u;
+    autoLumber:false, avoidNodeId:0, avoidUntil:0, replanCount:0, retryCount:0, slideDir:0,
+    escaping:false, escapeCooldown:0, stallReplanFailed:false,
+    escapeAnchorX:null, escapeAnchorY:null, escapeAnchorSince:0,
+    pathTopologyVersion:-1, avoidCell:null, repairPaid:false };
+  // Spawn jitter (T2.9): up to 6 random offsets, first !pointBlocked at
+  // radius+2; then iterative resolveCollision; if still blocked, fall back
+  // to the nearest free point near the requested spawn.
+  let placed = false;
+  for (let attempt = 0; attempt < 6 && !placed; attempt++) {
+    const cx = attempt === 0 ? x : x + rand(-16, 16), cy = attempt === 0 ? y : y + rand(-16, 16);
+    if (!pointBlocked(cx, cy, u.radius + 2)) { u.x = cx; u.y = cy; placed = true; }
+  }
+  if (!placed) { const free = nearestFreePoint(x, y, u.radius + 2); if (free) { u.x = free.x; u.y = free.y; } }
+  units.push(u); resolveCollision(u);
+  if (pointBlocked(u.x, u.y, u.radius + 2)) {
+    const free = nearestFreePoint(x, y, u.radius + 2);
+    if (free) { u.x = free.x; u.y = free.y; resolveCollision(u); }
+  }
+  return u;
 }
 function spawnBuilding(type, team, x, y, instant = false) {
   const d = BUILDINGS[type];
@@ -686,7 +1206,12 @@ function spawnBuilding(type, team, x, y, instant = false) {
     underConstruction: !instant, progress: instant ? 1 : 0,
     buildTime: d.buildTime, builder:null, queue:[], queueTimer:0,
     attackTimer:0, rallyX: x, rallyY: y + d.h/2 + 60, dead:false, flash:0 };
-  buildings.push(b); return b;
+  buildings.push(b);
+  // Default rally must not sit inside this (or any) building / obstacle:
+  // validate with the same helper as right-click rally (T2.9, clear=18).
+  const free = nearestFreePoint(b.rallyX, b.rallyY, 18);
+  if (free) { b.rallyX = free.x; b.rallyY = free.y; }
+  return b;
 }
 function canPlace(type, x, y) {
   const d = BUILDINGS[type];
@@ -695,11 +1220,17 @@ function canPlace(type, x, y) {
   // to pass between two buildings, otherwise the gap is an impassable wall.
   for (const b of buildings)
     if (Math.abs(x-b.x) < (d.w+b.w)/2 + 34 && Math.abs(y-b.y) < (d.h+b.h)/2 + 34) return false;
-  for (const t of trees) if (!t.dead && !t.falling && x - d.w/2 - 12 < t.x && t.x < x + d.w/2 + 12 &&
+  for (const t of trees) if (!t.dead && x - d.w/2 - 12 < t.x && t.x < x + d.w/2 + 12 &&
       y - d.h/2 - 12 < t.y && t.y < y + d.h/2 + 12) return false;
   for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < d.w/2 + 50) return false;
-  for (const p of props) if (p.solid && x - d.w/2 - 12 < p.x && p.x < x + d.w/2 + 12 &&
-      y - d.h/2 - 12 < p.y && p.y < y + d.h/2 + 12) return false;
+  // Props: circles need a 12px pad around the rect; fences must keep 12px
+  // segment-to-rect clearance (T2.11). Decor never blocks placement.
+  for (const p of propsInRect(x - d.w/2 - 12, y - d.h/2 - 12, x + d.w/2 + 12, y + d.h/2 + 12, 0)) {
+    if (p.kind === "fence") {
+      if (segRectDist(p.x1, p.y1, p.x2, p.y2, { x, y, w: d.w, h: d.h }) < 12) return false;
+    } else if (p.solid && x - d.w/2 - 12 < p.x && p.x < x + d.w/2 + 12 &&
+        y - d.h/2 - 12 < p.y && p.y < y + d.h/2 + 12) return false;
+  }
   return true;
 }
 function findValidSpotNear(x, y, w, h) {
@@ -713,11 +1244,15 @@ function canPlaceBySize(w, h, x, y) {
   if (x - w/2 < 20 || y - h/2 < 20 || x + w/2 > WORLD_W-20 || y + h/2 > WORLD_H-20) return false;
   for (const b of buildings)
     if (Math.abs(x-b.x) < (w+b.w)/2 + 34 && Math.abs(y-b.y) < (h+b.h)/2 + 34) return false;
-  for (const t of trees) if (!t.dead && !t.falling && x - w/2 - 12 < t.x && t.x < x + w/2 + 12 &&
+  for (const t of trees) if (!t.dead && x - w/2 - 12 < t.x && t.x < x + w/2 + 12 &&
       y - d_h(h) < t.y && t.y < y + d_h(h)) return false;
   for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < w/2 + 50) return false;
-  for (const p of props) if (p.solid && x - w/2 - 12 < p.x && p.x < x + w/2 + 12 &&
-      y - d_h(h) < p.y && p.y < y + d_h(h)) return false;
+  for (const p of propsInRect(x - w/2 - 12, y - d_h(h), x + w/2 + 12, y + d_h(h), 0)) {
+    if (p.kind === "fence") {
+      if (segRectDist(p.x1, p.y1, p.x2, p.y2, { x, y, w, h }) < 12) return false;
+    } else if (p.solid && x - w/2 - 12 < p.x && p.x < x + w/2 + 12 &&
+        y - d_h(h) < p.y && p.y < y + d_h(h)) return false;
+  }
   return true;
   function d_h(hh){ return hh/2 + 12; }
 }
@@ -746,20 +1281,20 @@ function nearestDeposit(team, x, y, kind) {
    time (enforced in updateUnit). */
 function nodeApproach(u, node) {
   const baseR = node.kind === "mine" ? MINE_R + u.radius + 6 : TREE_R + u.radius + 6;
-  const mates = units.filter(o => o !== u && !o.dead && o.state === "gather" && o.node === node);
-  const idx = mates.filter(o => o.id < u.id).length;
-  const slot = (idx - mates.length / 2) * 0.55;
-  const baseA = Math.atan2(u.y - node.y, u.x - node.x) + slot;
-  const offsets = [0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.3, -2.3, 3.1, -3.1];
-  for (const r of [baseR, baseR + 4, baseR + 8]) for (const off of offsets) {
-    const x = node.x + Math.cos(baseA + off) * r, y = node.y + Math.sin(baseA + off) * r;
-    if (!pointBlocked(x, y, GRID_CLEAR) && !pointBlocked(x, y, u.radius + 2)) return { x, y };
+  // Full circle, expanding rings (T2.7); collect every free candidate and
+  // return the one nearest the unit, instead of the first angle tried.
+  const cands = [];
+  for (const r of [baseR, baseR + 4, baseR + 8, baseR + 12, baseR + 16]) {
+    for (let a = 0; a < Math.PI * 2; a += 0.35) {
+      const x = node.x + Math.cos(a) * r, y = node.y + Math.sin(a) * r;
+      if (pointBlocked(x, y, GRID_CLEAR) || pointBlocked(x, y, u.radius + 2)) continue;
+      cands.push({ x, y });
+    }
   }
-  return null;
+  if (!cands.length) return null;
+  cands.sort((p, q) => dist(u.x, u.y, p.x, p.y) - dist(u.x, u.y, q.x, q.y));
+  return cands[0];
 }
-/* Deposit stand point: nearest point on the rectangle expanded by
-   radius+10, slid along the expanded perimeter until it is collision-free
-   (a tree growing against the wall must not make delivery impossible). */
 /* Walk `delta` px along the expanded-rect perimeter (clockwise from the
    top-left corner). Used to spread simultaneous carriers along the wall
    instead of stacking every one on the same stand point. */
@@ -776,36 +1311,106 @@ function walkPerimeter(x1, y1, x2, y2, px, py, delta) {
   s -= right; if (s < bottom) return { x: x2 - s, y: y2 };
   return { x: x1, y: y2 - (s - bottom) };
 }
+/* Unified stand-point search (T2.7): every free point on the expanded
+   rectangle perimeter across rings pad0, +6, +12, +18 (12px step), validated
+   ONLY by pointBlocked(x, y, radius+2) — the continuous clearance, which is
+   stricter than GRID_CLEAR for knights. All free points are collected
+   (never a first-edge return), deduped, and sorted by distance from `from`;
+   within 8px of the best distance, `prefer` (the click) breaks the tie.
+   slotIndex > 0 anchors the choice slotIndex*24px along the pad0 perimeter
+   via walkPerimeter and picks the candidate nearest that anchor, provided
+   it is no more than +40px farther from `from` than the best candidate.
+   Returns [] when no stand point is free — callers must treat that as
+   failure; there is deliberately no last-resort point. */
+function standPointCandidates(u, b, opts = {}) {
+  const pad0 = opts.pad0 !== undefined ? opts.pad0 : u.radius + 10;
+  const from = opts.from || { x: u.x, y: u.y };
+  const prefer = opts.prefer || null;
+  const slotIndex = opts.slotIndex || 0;
+  const seen = new Set(), out = [];
+  for (const pad of [pad0, pad0 + 6, pad0 + 12, pad0 + 18]) {
+    const x1 = b.x - b.w/2 - pad, x2 = b.x + b.w/2 + pad;
+    const y1 = b.y - b.h/2 - pad, y2 = b.y + b.h/2 + pad;
+    const edges = [[x1, y1, x2, y1], [x2, y1, x2, y2], [x2, y2, x1, y2], [x1, y2, x1, y1]];
+    for (const [ax, ay, bx, by] of edges) {
+      const steps = Math.max(1, Math.round(dist(ax, ay, bx, by) / 12));
+      for (let i = 0; i < steps; i++) {
+        const x = ax + (bx - ax) * i / steps, y = ay + (by - ay) * i / steps;
+        const k = Math.round(x) + "," + Math.round(y);
+        if (seen.has(k)) continue; seen.add(k);
+        if (pointBlocked(x, y, u.radius + 2)) continue;
+        out.push({ x, y });
+      }
+    }
+  }
+  out.sort((a, c) => {
+    const da = dist(from.x, from.y, a.x, a.y), db = dist(from.x, from.y, c.x, c.y);
+    if (prefer && Math.abs(da - db) <= 8) return dist(a.x, a.y, prefer.x, prefer.y) - dist(c.x, c.y, prefer.x, prefer.y);
+    return da - db;
+  });
+  if (slotIndex > 0 && out.length) {
+    const best = out[0], bestD = dist(from.x, from.y, best.x, best.y);
+    const base = standPointForRect(b, from.x, from.y, pad0);
+    const anchor = walkPerimeter(b.x - b.w/2 - pad0, b.y - b.h/2 - pad0,
+      b.x + b.w/2 + pad0, b.y + b.h/2 + pad0, base.x, base.y, slotIndex * 24);
+    let chosen = best;
+    for (const c of out) {
+      if (dist(from.x, from.y, c.x, c.y) > bestD + 40) continue;
+      if (dist(c.x, c.y, anchor.x, anchor.y) < dist(chosen.x, chosen.y, anchor.x, anchor.y)) chosen = c;
+    }
+    if (chosen !== best) return [chosen, ...out.filter(c => c !== chosen)];
+  }
+  return out;
+}
+function standPointFree(u, b, opts) {
+  const c = standPointCandidates(u, b, opts);
+  return c.length ? c[0] : null;
+}
+/* Work-range stand candidates (P2): standPointCandidates includes outer-ring
+   corners whose rectDist (pad*sqrt(2)) can exceed the work range (repair/build
+   radius+40, attack-building range+radius). Unfiltered, a unit arriving at
+   such a point never enters work range yet path-completes, so the repath
+   iteration re-picks the unit's current point forever. Filter by rectDist
+   and, for repath iterations only, drop candidates <12px from the unit so a
+   unit never re-selects itself: followPath skips a waypoint at <8px and
+   accepts a goal at <=12px, so a candidate inside 12px is already "reached"
+   and repathing to it is a no-op. Repath callers also pass 8px of rectDist
+   slack (maxRectDist-8) for the same reason: followPath stops up to 8px
+   short of its goal, which can push rectDist past the work gate. Exhaustion
+   keeps the callers' existing
+   failure behaviour instead of looping. */
+function workRangeStandCandidates(u, b, maxRectDist, excludeCurrent = false) {
+  return standPointCandidates(u, b).filter(c =>
+    rectDist(c.x, c.y, b) <= maxRectDist &&
+    (!excludeCurrent || dist(u.x, u.y, c.x, c.y) >= 12));
+}
+/* Mine stand points (T2.7): rings around the mine face at
+   MINE_R + radius + 6, +10, +14, +16 (base +4, +8, and capped at +16 per
+   the acceptance range), full circle at 0.35 rad, validated
+   only by pointBlocked(..., radius+2), sorted by distance to the unit. */
+function mineStandCandidates(u, m) {
+  const cands = [], seen = new Set();
+  for (const off of [6, 10, 14, 16]) {
+    const r = MINE_R + u.radius + off;
+    for (let a = 0; a < Math.PI * 2; a += 0.35) {
+      const x = m.x + Math.cos(a) * r, y = m.y + Math.sin(a) * r;
+      const k = Math.round(x) + "," + Math.round(y);
+      if (seen.has(k)) continue; seen.add(k);
+      if (pointBlocked(x, y, u.radius + 2)) continue;
+      cands.push({ x, y });
+    }
+  }
+  cands.sort((p, q) => dist(u.x, u.y, p.x, p.y) - dist(u.x, u.y, q.x, q.y));
+  return cands;
+}
+/* Deposit stand point (T2.7): global minimum over standPointCandidates,
+   with the mate slot applied inside it via walkPerimeter. Null when no
+   free stand point exists — callers must check !p. */
 function depositApproach(u, dep) {
-  let p = standPointForRect(dep, u.x, u.y, u.radius + 10);
-  // Spread carriers: if mates are already heading to the same deposit, shift
-  // this stand point along the perimeter so they do not push each other
-  // off the goal (separation jitter kept d just above the skip threshold).
   const mates = units.filter(o => o !== u && !o.dead && o.state === "gather" && o.phase === "toDeposit" &&
     nearestDeposit(o.team, o.x, o.y, o.node ? o.node.kind : "mine") === dep);
   const idx = mates.filter(o => o.id < u.id).length;
-  if (idx > 0) {
-    const pad = u.radius + 10;
-    const shifted = walkPerimeter(dep.x - dep.w/2 - pad, dep.y - dep.h/2 - pad,
-      dep.x + dep.w/2 + pad, dep.y + dep.h/2 + pad, p.x, p.y, idx * 24);
-    if (!pointBlocked(shifted.x, shifted.y, u.radius + 2)) p = shifted;
-  }
-  if (!pointBlocked(p.x, p.y, u.radius + 2)) return p;
-  const pad = u.radius + 10;
-  const x1 = dep.x - dep.w/2 - pad, x2 = dep.x + dep.w/2 + pad;
-  const y1 = dep.y - dep.h/2 - pad, y2 = dep.y + dep.h/2 + pad;
-  const per = [[x1, y1, x2, y1], [x2, y1, x2, y2], [x2, y2, x1, y2], [x1, y2, x1, y1]];
-  for (const [ax, ay, bx, by] of per) {
-    const steps = Math.max(1, Math.round(dist(ax, ay, bx, by) / 14));
-    let best = null, bd = Infinity;
-    for (let i = 0; i <= steps; i++) {
-      const x = ax + (bx - ax) * i / steps, y = ay + (by - ay) * i / steps;
-      if (pointBlocked(x, y, u.radius + 2)) continue;
-      const d = dist(x, y, u.x, u.y); if (d < bd) { bd = d; best = { x, y }; }
-    }
-    if (best) return best;
-  }
-  return p; // last resort: setPath will fail cleanly and the idle retry kicks in
+  return standPointFree(u, dep, { slotIndex: idx });
 }
 /* Stand distance the unit must be within to actually work a node. */
 function nodeWorkRange(u, node) { return (node.kind === "mine" ? MINE_R : TREE_R) + u.radius + 18; }
@@ -833,6 +1438,7 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   if (u.state === "repair") refundRepair(u); // before repairTarget is cleared
   u.hold = false; u.autoLumber = false;
   u.path = null; u.pathIndex = 0; u.goalX = null; u.goalY = null;
+  u.goalState = null;
   u.pathFailed = false; u.stuckTime = 0; u.lastWpDist = Infinity;
   u.replanCount = 0; u.replanCooldown = 0; u.repathTimer = 0;
   u.fleeTimer = 0; u.slideDir = 0;
@@ -840,7 +1446,29 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   u.phase = null;
   if (!keepNode) u.node = null;
   if (!keepLoad) dropLoad(u);
-  u.nextPathRetry = 0; u.avoidUntil = 0; u.avoidNodeId = 0;
+  u.nextPathRetry = 0; u.avoidUntil = 0; u.avoidNodeId = 0; u.retryCount = 0;
+  u.avoidCell = null; u.avoidCells = []; u.repairPaid = false;
+  u.escaping = false; u.escapeCooldown = 0; u.stallReplanFailed = false;
+  u.escapeAnchorX = null; u.escapeAnchorY = null; u.escapeAnchorSince = 0;
+}
+/* Unified pathFailed retry (T2.6): backoff 1.5, 3, 6, 6s, max 4 retries,
+   then the caller goes idle. retryCount counts failed retries so far. */
+function schedulePathRetry(u) {
+  u.nextPathRetry = elapsed + Math.min(6, 1.5 * Math.pow(2, u.retryCount || 0));
+}
+/* Called when elapsed >= nextPathRetry and the unit still has a goal.
+   Nudges a blocked goal free first; success (via setPath) resets retryCount.
+   Returns false only when the retry budget is exhausted — caller goes idle. */
+function attemptPathRetry(u) {
+  if ((u.retryCount || 0) >= 4) return false;
+  const g = nudgeGoalFree(u, u.goalX, u.goalY);
+  const tx = g ? g.x : u.goalX, ty = g ? g.y : u.goalY;
+  if (tx != null && setPath(u, tx, ty)) return true;
+  u.retryCount = (u.retryCount || 0) + 1;
+  u.pathFailed = true;
+  if (u.retryCount >= 4) return false;
+  schedulePathRetry(u);
+  return true;
 }
 function orderGather(unit, node, auto = false) {
   clearOrderState(unit);
@@ -851,27 +1479,48 @@ function orderGather(unit, node, auto = false) {
     unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return; }
   if (!setPath(unit, p.x, p.y)) { unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; }
 }
-function orderMove(u, x, y) {
+/* Formation offset (T2.10): concentric rings around the clicked point —
+   ring k = floor(idx/6), slot idx%6, radius 28 + k*18, angle
+   (idx%6)/6*2π + k*π/6. idx 0 is the centre itself. Applied BEFORE
+   sanitizeDestination, per target. Only move/attackMove use it. */
+function formationOffset(idx) {
+  if (!idx) return { x: 0, y: 0 };
+  const k = Math.floor(idx / 6), slot = idx % 6;
+  const a = slot / 6 * Math.PI * 2 + k * Math.PI / 6;
+  return { x: Math.cos(a) * (28 + k * 18), y: Math.sin(a) * (28 + k * 18) };
+}
+function orderMove(u, x, y, idx = 0, n = 1) {
   clearOrderState(u);
   u.state = "move";
-  const p = sanitizeDestination(u, clamp(x, 20, WORLD_W-20), clamp(y, 20, WORLD_H-20));
-  setPath(u, p.x, p.y);
+  u.goalState = "move";
+  const off = formationOffset(idx);
+  const p = sanitizeDestination(u, clamp(x + off.x, 20, WORLD_W-20), clamp(y + off.y, 20, WORLD_H-20));
+  if (!setPath(u, p.x, p.y)) schedulePathRetry(u); // T2.6: stay in "move" until the retry, not instant idle
 }
-function orderAttackMove(u, x, y) {
+function orderAttackMove(u, x, y, idx = 0, n = 1) {
   clearOrderState(u);
   u.state = "attackMove";
+  u.goalState = "attackMove";
   // Callers aim at building centres (AI waves); sanitize to the wall, not inside.
-  const p = sanitizeDestination(u, clamp(x, 20, WORLD_W-20), clamp(y, 20, WORLD_H-20));
-  setPath(u, p.x, p.y);
+  const off = formationOffset(idx);
+  const p = sanitizeDestination(u, clamp(x + off.x, 20, WORLD_W-20), clamp(y + off.y, 20, WORLD_H-20));
+  if (!setPath(u, p.x, p.y)) schedulePathRetry(u);
 }
 function orderAttack(u, target) {
   if (target && target.team && target.team === u.team) return; // depth defence: never attack an ally (mines have team:null)
   clearOrderState(u);
   u.state = "attack"; u.target = target; u.attackTimer = 0;
   if (target.kind === "building") {
-    const p = standPointForRect(target, u.x, u.y, u.radius + 10);
-    u.attackStandX = p.x; u.attackStandY = p.y; u.repathTimer = 0;
-    setPath(u, p.x, p.y);
+    for (const c of workRangeStandCandidates(u, target, u.range + u.radius)) {
+      if (setPath(u, c.x, c.y)) { u.attackStandX = c.x; u.attackStandY = c.y; return; }
+    }
+    // Exhausted: stay in "attack" and repath on a timer (T2.7), never idle.
+    u.repathTimer = 1.0; u.path = null; u.pathFailed = false;
+  } else if (target.kind === "mine") {
+    for (const c of mineStandCandidates(u, target)) {
+      if (setPath(u, c.x, c.y)) { u.attackStandX = c.x; u.attackStandY = c.y; return; }
+    }
+    u.repathTimer = 1.0; u.path = null; u.pathFailed = false;
   }
 }
 function orderFlee(u, fromX, fromY) {
@@ -879,23 +1528,30 @@ function orderFlee(u, fromX, fromY) {
   u.state = "flee"; u.fleeTimer = 3; u.fleeFrom = { x: fromX, y: fromY };
   const a = Math.atan2(u.y - fromY, u.x - fromX);
   const p = sanitizeDestination(u, clamp(u.x + Math.cos(a)*190, 20, WORLD_W-20), clamp(u.y + Math.sin(a)*190, 20, WORLD_H-20));
-  setPath(u, p.x, p.y);
+  if (!setPath(u, p.x, p.y)) schedulePathRetry(u);
 }
 function orderBuild(unit, foundation) {
   if (!foundation || foundation.team !== unit.team) return; // depth defence: build only own foundations
   clearOrderState(unit);
-  unit.state = "build"; unit.buildTarget = foundation;
-  const p = standPointForRect(foundation, unit.x, unit.y, unit.radius + 10);
-  const ok = setPath(unit, p.x, p.y);
-  if (ok) foundation.builder = unit; // claim immediately, not on arrival
-  else unit.nextPathRetry = elapsed + 2; // backoff so AI assignment does not re-issue the same peon every frame
-  return ok;
+  // Stand point + successful setPath first; only then claim the foundation
+  // (T2.7). Exhaustion: stay idle, return false, back off AI re-issue.
+  for (const c of workRangeStandCandidates(unit, foundation, unit.radius + 40)) {
+    if (setPath(unit, c.x, c.y)) {
+      unit.state = "build"; unit.buildTarget = foundation;
+      foundation.builder = unit; // claim immediately, not on arrival
+      return true;
+    }
+  }
+  unit.state = "idle"; unit.buildTarget = null; unit.path = null;
+  unit.nextPathRetry = elapsed + 2; // backoff so AI assignment does not re-issue the same peon every frame
+  return false;
 }
 /* Repair: a peon walks to the wall of a damaged, completed, own building
-   and hammers it back to full HP. The price is charged up front and scales
-   with the missing HP (a share of the building's build cost), so a scratch
-   is cheap and a near-wreck is almost as dear as rebuilding. Only peons
-   repair; any other order interrupts and the unrepaired part is not refunded. */
+   and hammers it back to full HP. The price scales with the missing HP
+   (a share of the building's build cost). Payment is ON ARRIVAL (T2.7 hook
+   for Phase 3 T3.3): orderRepair only validates affordability and builds a
+   path; updateUnit pays exactly once, guarded by u.repairPaid, on first
+   entry into work range. Interruption before arrival costs nothing. */
 function repairCost(b) {
   const frac = clamp(1 - b.hp / b.maxHp, 0, 1);
   return { gold: Math.ceil(frac * BUILDINGS[b.type].gold), lumber: Math.ceil(frac * BUILDINGS[b.type].lumber) };
@@ -905,11 +1561,15 @@ function orderRepair(unit, building) {
       building.underConstruction || building.hp >= building.maxHp) return false;
   if (!canAfford(unit.team, repairCost(building))) return false;
   clearOrderState(unit);
-  pay(unit.team, repairCost(building));
-  unit.state = "repair"; unit.repairTarget = building;
-  const p = standPointForRect(building, unit.x, unit.y, unit.radius + 10);
-  setPath(unit, p.x, p.y);
-  return true;
+  // Candidates + successful setPath before state; no payment here.
+  for (const c of workRangeStandCandidates(unit, building, unit.radius + 40)) {
+    if (setPath(unit, c.x, c.y)) {
+      unit.state = "repair"; unit.repairTarget = building; unit.repairPaid = false;
+      return true;
+    }
+  }
+  unit.state = "idle"; unit.repairTarget = null; unit.path = null; unit.pathFailed = false;
+  return false; // no money spent on exhaustion
 }
 function startProduction(building, type, actorTeam = "blue") {
   const d = UNITS[type];
@@ -999,7 +1659,7 @@ function dealDamage(target, amount, attackerTeam, attacker) {
   target.hp -= Math.max(1, Math.round(amount * Math.max(.1, 1 - armor * .06)));
   target.flash = .12;
   if (target.hp <= 0 && !target.dead) {
-    target.hp = 0; target.dead = true;
+    target.hp = 0; target.dead = true; deadDirty = true;
     if (target.kind === "building" || target.kind === "mine") bumpTopology();
     if (target.kind === "unit") { burst(target.x, target.y - 18, "#c94a38", 14); burst(target.x, target.y - 12, "#8a8a8a", 8); }
     else if (target.kind === "building") { burst(target.x, target.y - 10, "#a9824f", 24); burst(target.x, target.y - 20, "#e8c66a", 10); }
@@ -1039,12 +1699,37 @@ function updateUnit(u, dt) {
   u.attackTimer = Math.max(0, u.attackTimer - dt);
   switch (u.state) {
     case "move":
-      if (followPath(u, dt)) { u.state = "idle"; u.pathFailed = false; }
+      if (u.pathFailed) { // T2.6: wait for backoff, then retry — no instant idle
+        if (elapsed < (u.nextPathRetry || 0)) break;
+        // A unit wedged inside a trunk / pocket cannot replan from the same
+        // spot (findPath is null from there, however many times retried) and
+        // followPath — the only escape caller — is not running while
+        // pathFailed. Try one escape (segmentFree gate + 3s cooldown still
+        // apply) before spending a setPath retry from the same position.
+        u.stallReplanFailed = true;
+        if (tryEscape(u, 0, true)) { u.pathFailed = false; u.retryCount = 0; break; }
+        if (!attemptPathRetry(u)) { u.state = "idle"; u.pathFailed = false; u.path = null; u.retryCount = 0; }
+        break;
+      }
+      if (!u.path && u.goalX != null) { setPath(u, u.goalX, u.goalY); break; } // topology invalidation (T2.3)
+      if (followPath(u, dt)) {
+        if (u.pathFailed) schedulePathRetry(u);
+        else { u.state = "idle"; u.pathFailed = false; u.retryCount = 0; }
+      }
       break;
     case "attackMove": {
       const foe = findEnemyInRange(u.x, u.y, u.sight, u.team, true);
       if (foe) { orderAttack(u, foe); break; }
-      if (followPath(u, dt)) { u.state = "idle"; u.pathFailed = false; }
+      if (u.pathFailed) {
+        if (elapsed < (u.nextPathRetry || 0)) break;
+        if (!attemptPathRetry(u)) { u.state = "idle"; u.pathFailed = false; u.path = null; u.retryCount = 0; }
+        break;
+      }
+      if (!u.path && u.goalX != null) { setPath(u, u.goalX, u.goalY); break; }
+      if (followPath(u, dt)) {
+        if (u.pathFailed) schedulePathRetry(u);
+        else { u.state = "idle"; u.pathFailed = false; u.retryCount = 0; }
+      }
       break; }
     case "attack": {
       const t = u.target;
@@ -1056,9 +1741,11 @@ function updateUnit(u, dt) {
         if (rectDist(u.x, u.y, t) > u.range + u.radius) {
           if (!u.path || u.pathIndex >= u.path.length || u.pathFailed) {
             if (u.repathTimer <= 0) {
-              const p = standPointForRect(t, u.x, u.y, u.radius + 10);
-              u.attackStandX = p.x; u.attackStandY = p.y;
-              if (!setPath(u, p.x, p.y)) u.repathTimer = 1.0;
+              let ok = false;
+              for (const c of workRangeStandCandidates(u, t, u.range + u.radius - 8, true)) {
+                if (setPath(u, c.x, c.y)) { u.attackStandX = c.x; u.attackStandY = c.y; ok = true; break; }
+              }
+              if (!ok) { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
             }
           } else followPath(u, dt);
           break;
@@ -1072,7 +1759,11 @@ function updateUnit(u, dt) {
         if (!u.path || u.pathIndex >= u.path.length || u.pathFailed ||
             (u.goalX != null && dist(t.x, t.y, u.goalX, u.goalY) > 40)) {
           if (u.repathTimer <= 0) {
-            if (!setPath(u, t.x, t.y)) u.repathTimer = 1.0;
+            if (t.kind === "mine") {
+              let ok = false;
+              for (const c of mineStandCandidates(u, t)) if (setPath(u, c.x, c.y)) { ok = true; break; }
+              if (!ok) { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
+            } else if (!setPath(u, t.x, t.y)) u.repathTimer = 1.0;
           }
         } else if (followPath(u, dt) && u.pathFailed) u.repathTimer = 1.0;
         break;
@@ -1111,6 +1802,12 @@ function updateUnit(u, dt) {
           if (busy) { u.phase = "waitTree"; }
           else { u.phase = "harvest"; u.harvestTimer = node.kind === "mine" ? ECON.goldHarvest : ECON.lumberHarvest; }
         }
+        else if (!u.path) { // topology invalidation: re-derive the approach (T2.3)
+          const p = nodeApproach(u, node);
+          if (p && setPath(u, p.x, p.y)) break;
+          u.state = "idle"; u.node = null; u.phase = null; u.path = null; dropLoad(u);
+          u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
+        }
       } else if (u.phase === "waitTree") {
         // Wait at the approach point (no repath spam every 0.4s); start as
         // soon as the active harvester on this tree steps away.
@@ -1144,7 +1841,7 @@ function updateUnit(u, dt) {
           if (node.kind === "mine") {
             const take = Math.min(ECON.goldLoad, node.amount); u.carry = take; node.amount -= take;
             burst(node.x, node.y - 10, "#ffd94d", 5);
-            if (node.amount <= 0 && !node.dead) { node.dead = true; bumpTopology(); showHint("Шахта исчерпана!"); }
+            if (node.amount <= 0 && !node.dead) { node.dead = true; deadDirty = true; bumpTopology(); showHint("Шахта исчерпана!"); }
           } else {
             u.carry = ECON.lumberLoad; node.loads--;
             burst(node.x, node.y - 18, "#6fae4e", 6);
@@ -1154,7 +1851,7 @@ function updateUnit(u, dt) {
           if (!dep) { u.state = "idle"; u.phase = null; u.path = null; break; } // keeps carry+node; idle resumes delivery when a deposit exists
           u.phase = "toDeposit";
           const p = depositApproach(u, dep);
-          if (!setPath(u, p.x, p.y)) { u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; } // keep carry+node for the idle retry
+          if (!p || !setPath(u, p.x, p.y)) { u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; } // keep carry+node for the idle retry
         }
       } else if (u.phase === "toDeposit") {
         const dep = nearestDeposit(u.team, u.x, u.y, u.node ? u.node.kind : "mine");
@@ -1185,30 +1882,75 @@ function updateUnit(u, dt) {
           u.phase = "toNode";
           const p = nodeApproach(u, u.node);
           if (!p || !setPath(u, p.x, p.y)) { u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 2; }
+        } else if (!u.path) { // topology invalidation: re-derive the deposit approach
+          const p = depositApproach(u, dep);
+          if (p && setPath(u, p.x, p.y)) break;
+          u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; break;
         }
       }
       break; }
     case "flee": {
       u.fleeTimer -= dt;
-      if (followPath(u, dt) || u.fleeTimer <= 0) { u.state = "idle"; u.fleeTimer = 0; u.pathFailed = false; }
+      if (u.fleeTimer <= 0) { u.state = "idle"; u.fleeTimer = 0; u.pathFailed = false; break; }
+      if (u.pathFailed) { // retry only while still fleeing (T2.6)
+        if (elapsed < (u.nextPathRetry || 0)) break;
+        if (!attemptPathRetry(u)) { u.state = "idle"; u.fleeTimer = 0; u.pathFailed = false; u.path = null; u.retryCount = 0; }
+        break;
+      }
+      if (!u.path && u.goalX != null) { setPath(u, u.goalX, u.goalY); break; }
+      if (followPath(u, dt)) {
+        if (u.pathFailed) schedulePathRetry(u);
+        else { u.state = "idle"; u.fleeTimer = 0; u.pathFailed = false; u.retryCount = 0; }
+      }
       break; }
     case "build": {
       const f = u.buildTarget;
       if (!f || !f.underConstruction || f.dead) { detachBuilder(u); u.state = "idle"; u.buildTarget = null; break; }
+      u.repathTimer = Math.max(0, u.repathTimer - dt);
+      if (!u.path || u.pathFailed) { // repath via stand candidates (T2.7), never first-failure idle
+        if (u.repathTimer <= 0) {
+          let ok = false;
+          for (const c of workRangeStandCandidates(u, f, u.radius + 32, true)) if (setPath(u, c.x, c.y)) { ok = true; break; }
+          if (!ok) { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
+        }
+        break;
+      }
       if (followPath(u, dt)) {
-        if (u.pathFailed) { detachBuilder(u); u.state = "idle"; u.buildTarget = null; u.pathFailed = false; u.nextPathRetry = elapsed + 2; }
+        if (u.pathFailed) { u.repathTimer = 1.0; u.pathFailed = false; u.path = null; }
+        else if (rectDist(u.x, u.y, f) >= u.radius + 40) {
+          // Arrived at a stand point outside work range (e.g. an unfiltered
+          // outer-ring corner from a stale path; the progress gate is strict
+          // < radius+40): repath through the same work-range candidate
+          // iteration instead of stalling with builder set but no progress.
+          let ok = false;
+          for (const c of workRangeStandCandidates(u, f, u.radius + 32, true)) if (setPath(u, c.x, c.y)) { ok = true; break; }
+          if (!ok) { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
+        }
         else { f.builder = u; u.angle = Math.atan2(f.y - u.y, f.x - u.x); }
       }
       break; }
     case "repair": {
       const f = u.repairTarget;
       if (!f || f.dead || f.underConstruction || f.hp >= f.maxHp) { u.state = "idle"; u.repairTarget = null; u.path = null; break; }
+      u.repathTimer = Math.max(0, u.repathTimer - dt);
       if (rectDist(u.x, u.y, f) > u.radius + 40) {
         if (!u.path || u.pathIndex >= u.path.length || u.pathFailed) {
-          const p = standPointForRect(f, u.x, u.y, u.radius + 10);
-          if (!setPath(u, p.x, p.y)) { u.state = "idle"; u.repairTarget = null; u.pathFailed = false; }
+          if (u.repathTimer <= 0) {
+            let ok = false;
+            for (const c of workRangeStandCandidates(u, f, u.radius + 32, true)) if (setPath(u, c.x, c.y)) { ok = true; break; }
+            // No idle on first failure, no re-call of orderRepair (which
+            // would re-validate/re-pay under the old model): back off.
+            if (!ok) { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
+          }
         } else followPath(u, dt);
         break;
+      }
+      // Payment-on-arrival hook (T2.7 / T3.3): pay exactly once, on first
+      // entry into work range, guarded by u.repairPaid. T3.3 completes the
+      // proportional-refund side via refundRepair(); do not pay before here.
+      if (!u.repairPaid) {
+        if (!canAfford(u.team, repairCost(f))) { u.state = "idle"; u.repairTarget = null; u.path = null; break; }
+        pay(u.team, repairCost(f)); u.repairPaid = true;
       }
       u.angle = Math.atan2(f.y - u.y, f.x - u.x);
       f.hp = Math.min(f.maxHp, f.hp + (f.maxHp / (f.buildTime * ECON.repairTimeFactor)) * dt);
@@ -1228,11 +1970,23 @@ function updateUnit(u, dt) {
       break; }
     case "idle": {
       if (u.hold) break;
+      // Return-to-goal (T2.10): separation can displace a just-arrived unit
+      // 12-64px from its formation goal; re-path to the stored goal instead
+      // of standing idle there. Only for move/attackMove goals, and never
+      // while carrying a load or assigned a node (delivery takes priority).
+      // followPath leaves the exhausted path (pathIndex >= length) in place
+      // on arrival, so an exhausted path counts as no path here.
+      if (u.goalState && u.goalX != null && u.goalY != null && (!u.path || u.pathIndex >= u.path.length) && !u.carry && !u.node &&
+          elapsed >= (u.nextPathRetry || 0) && dist(u.x, u.y, u.goalX, u.goalY) > 12) {
+        u.state = u.goalState;
+        if (!setPath(u, u.goalX, u.goalY)) u.nextPathRetry = elapsed + 1.5;
+        break;
+      }
       // Peon carrying but with no deposit: resume delivering instead of dropping.
       if (u.type === "peon" && u.carry > 0 && u.node && elapsed >= (u.nextPathRetry || 0)) {
         const dep = nearestDeposit(u.team, u.x, u.y, u.node.kind);
         if (dep) { u.state = "gather"; u.phase = "toDeposit"; const p = depositApproach(u, dep);
-          if (setPath(u, p.x, p.y)) break; u.nextPathRetry = elapsed + 1.5; }
+          if (p && setPath(u, p.x, p.y)) break; u.nextPathRetry = elapsed + 1.5; }
       }
       // Lumber peon whose tree fell (or whose path failed): continue to the
       // nearest other tree instead of standing idle forever. Explicit
@@ -1312,13 +2066,27 @@ function updateProjectiles(dt) {
   }
   projectiles = projectiles.filter(p => !p.hit);
 }
+/* Two-pass pairwise separation. d==0 (exact overlap) gets a deterministic
+   direction by ((a.id % 8) + (b.id % 8)) % 8. Buildings are NOT added here:
+   resolveCollision in the loop owns building/tree/mine/prop push-out.
+   Push is asymmetric by path progress: the unit nearer its current waypoint
+   (the leader) takes only 25% of the push, the trailing unit 75% — with an
+   equal split a pack following one waypoint forms a rigid ring around it
+   and never unjams (T2.10). Units without a path split evenly. */
 function separateUnits() {
-  for (let i=0;i<units.length;i++) for (let j=i+1;j<units.length;j++) {
-    const a=units[i], b=units[j]; if (a.dead || b.dead) continue;
-    const d = dist(a.x,a.y,b.x,b.y), min = a.radius + b.radius;
-    if (d > 0 && d < min) {
-      const push = (min-d)/2, ux=(a.x-b.x)/d, uy=(a.y-b.y)/d;
-      a.x += ux*push; a.y += uy*push; b.x -= ux*push; b.y -= uy*push;
+  const wpDist = u => (u.path && u.path[u.pathIndex] ? dist(u.x, u.y, u.path[u.pathIndex].x, u.path[u.pathIndex].y) : Infinity);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < units.length; i++) for (let j = i + 1; j < units.length; j++) {
+      const a = units[i], b = units[j]; if (a.dead || b.dead) continue;
+      const d = dist(a.x, a.y, b.x, b.y), min = a.radius + b.radius;
+      if (d >= min) continue;
+      let ux, uy;
+      if (d > 0) { ux = (a.x - b.x) / d; uy = (a.y - b.y) / d; }
+      else { const a0 = (((a.id % 8) + (b.id % 8)) % 8) * Math.PI / 4; ux = Math.cos(a0); uy = Math.sin(a0); }
+      const da = wpDist(a), db = wpDist(b);
+      const fa = (da !== Infinity && db !== Infinity && Math.abs(da - db) > 1) ? (da < db ? 0.25 : 0.75) : 0.5;
+      a.x += ux * (min - d) * fa; a.y += uy * (min - d) * fa;
+      b.x -= ux * (min - d) * (1 - fa); b.y -= uy * (min - d) * (1 - fa);
     }
   }
 }
@@ -1426,8 +2194,8 @@ function updateAI(dt) {
       // auto-engage covers the base), the rest attack. This makes the
       // player's push a real fight instead of a walk into an empty base.
       const attackers = Math.max(4, Math.ceil(squad.length * 0.65));
-      squad.slice(0, attackers).forEach(u => orderAttackMove(u, target.x, target.y));
-      squad.slice(attackers).forEach((u, i) => orderMove(u, ENEMY_BASE.x + (i % 2 ? 120 : -120), ENEMY_BASE.y + 140));
+      squad.slice(0, attackers).forEach((u, i) => orderAttackMove(u, target.x, target.y, i, attackers));
+      squad.slice(attackers).forEach((u, i) => orderMove(u, ENEMY_BASE.x + (i % 2 ? 120 : -120), ENEMY_BASE.y + 140, i, squad.length - attackers));
       ai.waveWarned = false;
     }
   }
@@ -1729,33 +2497,77 @@ function generateWorld() {
   generateProps();
   updateFog();
 }
-function generateProps() { // set dressing: solid boulders + non-solid barrels/carts/flags/torches/fences
+const PROP_R = { barrel: 9, crate: 10, cart: 13 }; // solid circle radii (T2.11); flag/torch/decor stay passable
+function generateProps() { // set dressing: solid rocks/barrels/crates/carts + segment-solid fences + passable decor
   props = [];
   const inBuilding = (x, y, pad) => buildings.some(b => x > b.x - b.w/2 - pad && x < b.x + b.w/2 + pad && y > b.y - b.h/2 - pad && y < b.y + b.h/2 + pad);
+  // clearSpot(x, y, r): the pad scales with the prop radius — 14px wall gap
+  // PLUS r, so a rock never overlaps a building wall (T2.11).
   const clearSpot = (x, y, r) => x > r && y > r && x < WORLD_W - r && y < WORLD_H - r &&
     !mines.some(m => dist(x, y, m.x, m.y) < 60 + r) && !trees.some(t => dist(x, y, t.x, t.y) < 30 + r) &&
-    !decor.some(d => dist(x, y, d.x, d.y) < 20 + r) && !inBuilding(x, y, 14) && !props.some(p => dist(x, y, p.x, p.y) < 20 + r);
+    !decor.some(d => dist(x, y, d.x, d.y) < 20 + r) && !inBuilding(x, y, 14 + r) &&
+    !props.some(p => p.kind === "fence" ? segPointDist(x, y, p.x1, p.y1, p.x2, p.y2) < 20 + r + FENCE_HW
+                                      : dist(x, y, p.x, p.y) < 20 + r);
+  // Fixed prop at a base: check with the per-type radius against buildings
+  // (pad 14 + r), trees/mines and already-placed props; on failure shift by
+  // ring +-12 / +-24 (up to 8 attempts), then skip with a warning.
+  const addFixed = (kind, x, y, team) => {
+    const r = PROP_R[kind] || 0;
+    const ok = (cx, cy) => cx > r && cy > r && cx < WORLD_W - r && cy < WORLD_H - r &&
+      !inBuilding(cx, cy, 14 + r) &&
+      !mines.some(m => dist(cx, cy, m.x, m.y) < 60 + r) &&
+      !trees.some(t => dist(cx, cy, t.x, t.y) < 30 + r) &&
+      !props.some(p => p.kind === "fence" ? segPointDist(cx, cy, p.x1, p.y1, p.x2, p.y2) < 20 + r + FENCE_HW
+                                          : dist(cx, cy, p.x, p.y) < 20 + r);
+    const attempts = [[0, 0], [12, 0], [-12, 0], [0, 12], [0, -12], [24, 0], [-24, 0], [0, 24], [0, -24]];
+    for (const [dx, dy] of attempts) if (ok(x + dx, y + dy)) {
+      props.push({ kind, x: x + dx, y: y + dy, team, phase: rand(0, 6.28), ...(r ? { solid: true, r } : {}) });
+      return;
+    }
+    console.warn("generateProps: skipping fixed prop", kind, "at", x, y, "- no free spot within +-24px");
+  };
+  // Fixed fence: segment must keep 14px from every building rect and 30px
+  // from tree trunks; same +-12/+-24 ring shift, up to 8 attempts.
+  const addFixedFence = (x1, y1, x2, y2, team) => {
+    const ok = (dx, dy) => !buildings.some(b => segRectDist(x1 + dx, y1 + dy, x2 + dx, y2 + dy, b) < 14) &&
+      !trees.some(t => segPointDist(t.x, t.y, x1 + dx, y1 + dy, x2 + dx, y2 + dy) < TREE_R + FENCE_HW);
+    const attempts = [[0, 0], [12, 0], [-12, 0], [0, 12], [0, -12], [24, 0], [-24, 0], [0, 24], [0, -24]];
+    for (const [dx, dy] of attempts) if (ok(dx, dy)) {
+      props.push({ kind: "fence", x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, team }); return;
+    }
+    console.warn("generateProps: skipping fixed fence", x1, y1, x2, y2, "- no free spot within +-24px");
+  };
   for (const base of [PLAYER_BASE, ENEMY_BASE]) {
     const team = base === PLAYER_BASE ? "blue" : "red";
-    const add = (kind, dx, dy) => props.push({ kind, x: base.x + dx, y: base.y + dy, team, phase: rand(0, 6.28) });
-    add("barrel", -72, 104); add("barrel", -58, 108); add("crate", 66, 106); add("cart", 118, 112);
-    add("torch", -28, 92); add("torch", 28, 92);
-    add("flag", -104, -46); add("flag", 104, -46);
-    props.push({ kind: "fence", x1: base.x - 150, y1: base.y + 128, x2: base.x - 34, y2: base.y + 128, team });
-    props.push({ kind: "fence", x1: base.x + 34, y1: base.y + 128, x2: base.x + 150, y2: base.y + 128, team });
+    addFixed("barrel", base.x - 72, base.y + 104, team); addFixed("barrel", base.x - 58, base.y + 108, team);
+    addFixed("crate", base.x + 66, base.y + 106, team); addFixed("cart", base.x + 118, base.y + 112, team);
+    addFixed("torch", base.x - 28, base.y + 92, team); addFixed("torch", base.x + 28, base.y + 92, team);
+    addFixed("flag", base.x - 104, base.y - 46, team); addFixed("flag", base.x + 104, base.y - 46, team);
+    addFixedFence(base.x - 150, base.y + 128, base.x - 34, base.y + 128, team);
+    addFixedFence(base.x + 34, base.y + 128, base.x + 150, base.y + 128, team);
   }
   const farm = buildings.find(b => b.type === "farm" && b.team === "red");
-  if (farm) { const m = 10;
-    props.push({ kind: "fence", x1: farm.x - farm.w/2 - m, y1: farm.y - farm.h/2 - m, x2: farm.x + farm.w/2 + m, y2: farm.y - farm.h/2 - m, team: "red" },
-      { kind: "fence", x1: farm.x - farm.w/2 - m, y1: farm.y + farm.h/2 + m, x2: farm.x + farm.w/2 + m, y2: farm.y + farm.h/2 + m, team: "red" },
-      { kind: "fence", x1: farm.x - farm.w/2 - m, y1: farm.y - farm.h/2 - m, x2: farm.x - farm.w/2 - m, y2: farm.y + farm.h/2 + m, team: "red" },
-      { kind: "fence", x1: farm.x + farm.w/2 + m, y1: farm.y - farm.h/2 - m, x2: farm.x + farm.w/2 + m, y2: farm.y + farm.h/2 + m, team: "red" }); }
+  if (farm) { const m = 10; // farm fences hug the farm rect: segment check, no shift (they define its field)
+    const fenceOK = (x1, y1, x2, y2) => !buildings.some(b => b !== farm && segRectDist(x1, y1, x2, y2, b) < 14) &&
+      !trees.some(t => segPointDist(t.x, t.y, x1, y1, x2, y2) < TREE_R + FENCE_HW);
+    const addFarmFence = (x1, y1, x2, y2) => {
+      if (fenceOK(x1, y1, x2, y2)) props.push({ kind: "fence", x1, y1, x2, y2, team: "red" });
+      else console.warn("generateProps: skipping farm fence", x1, y1, x2, y2, "- blocked by building/tree");
+    };
+    addFarmFence(farm.x - farm.w/2 - m, farm.y - farm.h/2 - m, farm.x + farm.w/2 + m, farm.y - farm.h/2 - m);
+    addFarmFence(farm.x - farm.w/2 - m, farm.y + farm.h/2 + m, farm.x + farm.w/2 + m, farm.y + farm.h/2 + m);
+    addFarmFence(farm.x - farm.w/2 - m, farm.y - farm.h/2 - m, farm.x - farm.w/2 - m, farm.y + farm.h/2 + m);
+    addFarmFence(farm.x + farm.w/2 + m, farm.y - farm.h/2 - m, farm.x + farm.w/2 + m, farm.y + farm.h/2 + m);
+  }
   let placed = 0, guard = 0; // scattered boulders (solid: pathing + placement respect them)
   while (placed < 70 && guard++ < 3000) {
     const x = rand(50, WORLD_W - 50), y = rand(50, WORLD_H - 50);
     if (dist(x, y, PLAYER_BASE.x, PLAYER_BASE.y) < 300 || dist(x, y, ENEMY_BASE.x, ENEMY_BASE.y) < 300) continue;
-    if (clearSpot(x, y, 18)) { props.push({ kind: "rock", x, y, solid: true, r: rand(13, 20), seed: rand(0, 6.28), phase: rand(0, 6.28) }); placed++; }
+    const r = rand(13, 20); // r generated BEFORE clearSpot so the 14+r pad is real (T2.11)
+    if (clearSpot(x, y, r)) { props.push({ kind: "rock", x, y, solid: true, r, seed: rand(0, 6.28), phase: rand(0, 6.28) }); placed++; }
   }
+  buildPropIndex(); // T2.8: props bucket built once here; props are never removed
+  bumpTopology(); // T2.4: solid props must be visible to the A* grid, not only to pointBlocked/segmentFree
 }
 
 /* Fog of war, rebuilt at 5 Hz from blue sight. fogExplored is cumulative
@@ -2920,7 +3732,7 @@ canvas.addEventListener("mousedown", e => {
   if (e.button !== 0) return;
   mouse.down = true;
   if (pendingAttackMove) {
-    ownUnits().forEach(u => orderAttackMove(u, w.x, w.y));
+    ownUnits().forEach((u, i) => orderAttackMove(u, w.x, w.y, i, ownUnits().length));
     clearModes(); return;
   }
   if (placement) {
@@ -2970,8 +3782,12 @@ function handleRightClick(w) {
   const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
   if (selB) {
     if ((selB.type === "townHall" || selB.type === "barracks") && !selB.underConstruction) {
-      selB.rallyX = clamp(w.x, 20, WORLD_W-20); selB.rallyY = clamp(w.y, 20, WORLD_H-20);
-      beep(560, .06); showHint("Точка сбора: " + Math.round(w.x) + ", " + Math.round(w.y));
+      // Rally must be free at clear=18 (knight radius 16 + 2): snap to the
+      // nearest free point; if none within 80px, reject and keep the old rally.
+      const free = nearestFreePoint(clamp(w.x, 20, WORLD_W-20), clamp(w.y, 20, WORLD_H-20), 18);
+      if (!free) { showHint("Невозможно поставить точку сбора здесь — нет свободного места."); return; }
+      selB.rallyX = free.x; selB.rallyY = free.y;
+      beep(560, .06); showHint("Точка сбора: " + Math.round(free.x) + ", " + Math.round(free.y));
     }
     return;
   }
@@ -2986,14 +3802,14 @@ function handleRightClick(w) {
   }
   if (enemy && enemy.kind === "tree") { // trees are chopped only, never attacked
     us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy, false));
-    us.filter(u => u.type !== "peon").forEach(u => orderMove(u, w.x, w.y));
+    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
     return;
   }
   const node = pickNodeAt(w.x, w.y);
   if (node) {
     const workers = us.filter(u => u.type === "peon");
     workers.forEach(u => orderGather(u, node, false));
-    us.filter(u => u.type !== "peon").forEach(u => orderMove(u, w.x, w.y));
+    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
     return;
   }
   const repairTarget = pickEntityAt(w.x, w.y);
@@ -3001,17 +3817,17 @@ function handleRightClick(w) {
       !repairTarget.underConstruction && repairTarget.hp < repairTarget.maxHp) {
     let any = false, failed = false;
     us.filter(u => u.type === "peon").forEach(u => { if (orderRepair(u, repairTarget)) any = true; else failed = true; });
-    us.filter(u => u.type !== "peon").forEach(u => orderMove(u, w.x, w.y));
+    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
     if (failed && !any) showHint("Не хватает ресурсов на ремонт.");
     return;
   }
   const foundation = pickEntityAt(w.x, w.y);
   if (foundation && foundation.kind === "building" && foundation.underConstruction && foundation.team === "blue") {
     us.filter(u => u.type === "peon").forEach(u => orderBuild(u, foundation));
-    us.filter(u => u.type !== "peon").forEach(u => orderMove(u, w.x, w.y));
+    us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
     return;
   }
-  us.forEach(u => orderMove(u, w.x, w.y));
+  us.forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
 }
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
@@ -3092,6 +3908,18 @@ function loop(ts) {
     for (const u of [...units]) updateUnit(u, dt);
     for (const b of [...buildings]) updateBuilding(b, dt);
     updateProjectiles(dt);
+    // TECH-17: compact dead entities once, only when something died, and
+    // BEFORE separation/resolve so dead units never enter them. Particles
+    // and floaters keep their own filters after their update below.
+    if (deadDirty) {
+      deadDirty = false;
+      units = units.filter(u => !u.dead);
+      buildings = buildings.filter(b => !b.dead);
+      trees = trees.filter(t => !t.dead);
+      mines = mines.filter(m => !m.dead);
+      selected = selected.filter(e => !e.dead);
+      for (const b of buildings) if (b.builder && (b.builder.dead || !units.includes(b.builder))) b.builder = null; // no dangling builder refs
+    }
     separateUnits();
     for (const u of units) resolveCollision(u); // separation must not push units into buildings
     if (particles.length < 450) for (const u of units) // dust kicked up by moving units
@@ -3101,20 +3929,14 @@ function loop(ts) {
     particles = particles.filter(p => p.life > 0);
     for (const f of floaters) { f.life -= dt; f.y += f.vy * dt; }
     floaters = floaters.filter(f => f.life > 0);
-    units = units.filter(u => !u.dead);
-    buildings = buildings.filter(b => !b.dead);
-    for (const b of buildings) if (b.builder && (b.builder.dead || !units.includes(b.builder))) b.builder = null; // no dangling builder refs
     for (const m of mines) m.flash = Math.max(0, (m.flash||0) - dt);
     for (const t of trees) if (t.shake) t.shake = Math.max(0, t.shake - dt * 2.2);
     for (const s of stumps) s.life -= dt;
     stumps = stumps.filter(s => s.life > 0);
     for (const t of trees) if (t.falling) {
       t.falling.t += dt;
-      if (t.falling.t >= 1.2) { t.dead = true; stumps.push({ x: t.x, y: t.y, life: 25 }); t.falling = null; }
+      if (t.falling.t >= 1.2) { t.dead = true; deadDirty = true; stumps.push({ x: t.x, y: t.y, life: 25 }); t.falling = null; bumpTopology(); }
     }
-    trees = trees.filter(t => !t.dead);
-    mines = mines.filter(m => !m.dead);
-    selected = selected.filter(e => !e.dead);
     fogTimer -= dt; if (fogTimer <= 0) { fogTimer = .2; updateFog(); } // 5 Hz explored-mask refresh
     if (Math.random() < dt * 3 && particles.length < 500) { // ambient pollen drifting over the viewport
       const life = rand(2, 4);
@@ -3142,6 +3964,7 @@ function openHelp() {
 function initWorld() { // full reset: world generation + every run-scoped array/state
   units = []; buildings = []; trees = []; mines = [];
   projectiles = []; particles = []; floaters = []; stumps = [];
+  deadDirty = false; propIndex = null; treeIndex = null;
   resources = { blue:{ gold:500, lumber:200 }, red:{ gold:500, lumber:200 } };
   elapsed = 0; paused = false; gameOver = false; selected = [];
   selSignature = "";
