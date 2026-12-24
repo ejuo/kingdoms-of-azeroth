@@ -836,6 +836,7 @@ function setPath(unit, x, y) {
   unit.pathIndex = 0; unit.goalX = x; unit.goalY = y;
   unit.pathFailed = !unit.path; unit.stuckTime = 0; unit.wpStuckTime = 0; unit.lastWpDist = Infinity; unit.replanCount = 0;
   unit.lastFollowX = unit.x; unit.lastFollowY = unit.y; // progress anchor for followPath
+  unit.finalAnchorX = null; unit.finalAnchorY = null; unit.finalAnchorSince = 0; // fresh final-approach gate (see below)
   if (unit.path) {
     unit.retryCount = 0; unit.nextPathRetry = 0;
     unit.pathTopologyVersion = topologyVersion;
@@ -873,6 +874,14 @@ function tryReplan(unit, opts = {}) {
   if (gx0 == null || gy0 == null) { unit.pathFailed = true; return 'exhausted'; }
   const avoidCells = opts.avoidCells || null;
   const applySuccess = (g, np) => {
+    // A ring candidate can move the goal away from the formation slot
+    // (e.g. a grove slot whose direct route is sealed): preserve the
+    // original move/attackMove goal so idle return-to-goal can still
+    // bring the unit back to it, as with an approach shift.
+    if ((unit.state === "move" || unit.state === "attackMove") && unit.origGoalX == null &&
+        unit.goalX != null && (unit.goalX !== g.x || unit.goalY !== g.y)) {
+      unit.origGoalX = unit.goalX; unit.origGoalY = unit.goalY;
+    }
     unit.path = np; unit.pathIndex = 0; unit.pathFailed = false;
     unit.goalX = g.x; unit.goalY = g.y;
     unit.replanCount = 0; unit.avoidCell = null; unit.replanCooldown = 1.0;
@@ -1016,6 +1025,126 @@ function tryEscape(unit, proj, stationary = false) {
   unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
   return true;
 }
+/* Final-approach unjam (move/attackMove only). A unit on its final
+   waypoint 12-90px from its formation goal can be force-balanced by
+   separation against an already-anchored neighbour: its step is cancelled
+   every frame. The existing stall gates never fire there — tryDirectShortcut
+   and the widened skip reset stuckTime/wpStuckTime and the escape anchor
+   every ~1s, and tryEscape refuses a free direct segment — so the unit
+   freezes indefinitely. finalAnchorX/Y is a dedicated cumulative anchor
+   that those resets do not touch: it refreshes only on >= 4px net
+   displacement, so >= 2.0s without a refresh proves < 4px net progress.
+   On a stall, shift the approach goal 20px perpendicular to the approach
+   direction (alternating sides, first side by unit-id parity), keeping
+   the ORIGINAL formation goal in origGoalX/Y for return-to-goal. At most
+   5 shifts per order; after that the existing stall/escape/pathFailed
+   backoff takes over. Transit (non-final) and non-move states are
+   untouched. */
+function finalApproachBase(unit) {
+  if (unit.origGoalX != null) return { x: unit.origGoalX, y: unit.origGoalY };
+  return unit.goalX != null ? { x: unit.goalX, y: unit.goalY } : null;
+}
+function finalApproachStalled(unit, isFinal) {
+  const clear = () => { unit.finalAnchorX = null; unit.finalAnchorY = null; unit.finalAnchorSince = 0; return false; };
+  if (!isFinal || unit.escaping || unit.goalX == null) return clear();
+  if (unit.state !== "move" && unit.state !== "attackMove") return clear();
+  const base = finalApproachBase(unit);
+  if (!base) return clear();
+  const d = dist(unit.x, unit.y, base.x, base.y);
+  // Upper bound 90, not 60: the anchored tangential slide can push a
+  // pinned unit outward past 60px, after which a 60 gate would never
+  // fire. The final-waypoint + 2.0s/<4px gate still excludes transit.
+  if (d <= 12 || d > 90) return clear();
+  if (unit.finalAnchorX == null) { unit.finalAnchorX = unit.x; unit.finalAnchorY = unit.y; unit.finalAnchorSince = elapsed; return false; }
+  // Displacement-based refresh (a projection-based variant was tried and
+  // fired shifts too aggressively in the clearing, exhausting the cap
+  // before the existing mechanisms could unjam; net displacement >= 4px
+  // is the progress signal that passed both clearing spawns).
+  if (dist(unit.x, unit.y, unit.finalAnchorX, unit.finalAnchorY) >= 4) { unit.finalAnchorX = unit.x; unit.finalAnchorY = unit.y; unit.finalAnchorSince = elapsed; return false; }
+  return elapsed - (unit.finalAnchorSince || 0) >= 2.0;
+}
+function tryFinalApproachShift(unit) {
+  const base0 = finalApproachBase(unit);
+  if (!base0 || unit.goalX == null) return false;
+  if ((unit.goalShiftCount || 0) >= 5) {
+    // Shift cap exhausted: one more kind of attempt, a wide loop detour
+    // that does not change the goal. A unit caged by three anchored
+    // neighbours (one east, one NE, one SE) cannot cross straight to
+    // any ±20/±32 shift, but a loop 80px out and 70px sideways can pass
+    // around the cage's edge. Alternating sides gives both corridors a
+    // turn; the goal itself (and the shift budget) is left untouched.
+    const dx0 = unit.goalX - unit.x, dy0 = unit.goalY - unit.y, len0 = Math.hypot(dx0, dy0);
+    if (len0 < 1e-6) return false;
+    const sign = !unit.slideFlip ? (unit.id % 2 ? 1 : -1) : -unit.slideFlip;
+    unit.slideFlip = sign;
+    const out = { x: clamp(unit.x - dx0 / len0 * 80, 20, WORLD_W - 20), y: clamp(unit.y - dy0 / len0 * 80, 20, WORLD_H - 20) };
+    const slide = { x: clamp(out.x + (-dy0 / len0) * sign * 70, 20, WORLD_W - 20), y: clamp(out.y + (dx0 / len0) * sign * 70, 20, WORLD_H - 20) };
+    if (pointBlocked(out.x, out.y, unit.radius + 2) || pointBlocked(slide.x, slide.y, unit.radius + 2)) return false;
+    setPath(unit, unit.goalX, unit.goalY);
+    if (unit.path && unit.path.length) unit.path = [out, slide, ...unit.path];
+    unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
+    unit.stuckTime = 0; unit.wpStuckTime = 0; unit.lastWpDist = Infinity; unit.stallReplanFailed = false;
+    return true;
+  }
+  const base = finalApproachBase(unit);
+  if (!base) return false;
+  const d = dist(unit.x, unit.y, base.x, base.y);
+  if (d <= 12 || d > 90) return false;
+  const dx = base.x - unit.x, dy = base.y - unit.y, len = Math.hypot(dx, dy);
+  if (len < 1e-6) return false;
+  if (unit.origGoalX == null) { unit.origGoalX = base.x; unit.origGoalY = base.y; }
+  const px = -dy / len, py = dx / len, ax = dx / len, ay = dy / len;
+  // Pick the shifted goal with real clearance from every other unit.
+  // Formation slots are 26px apart, so a blind ±20px perpendicular shift
+  // lands inside a neighbour's personal space and can never be arrived
+  // at (arrival needs 12px while the neighbour sits < 26px away). Prefer
+  // the parity/alternating perpendicular side, then the other side, then
+  // wider perpendicular and along-approach fallbacks; take the first
+  // obstacle-free candidate at least 2px clear of radius-sum, else the
+  // best-clearance candidate.
+  const firstSign = !unit.slideFlip ? (unit.id % 2 ? 1 : -1) : -unit.slideFlip;
+  const cands = [
+    { p: { x: clamp(base.x + px * firstSign * 20, 20, WORLD_W - 20), y: clamp(base.y + py * firstSign * 20, 20, WORLD_H - 20) }, s: firstSign },
+    { p: { x: clamp(base.x - px * firstSign * 20, 20, WORLD_W - 20), y: clamp(base.y - py * firstSign * 20, 20, WORLD_H - 20) }, s: -firstSign },
+    { p: { x: clamp(base.x + px * firstSign * 32, 20, WORLD_W - 20), y: clamp(base.y + py * firstSign * 32, 20, WORLD_H - 20) }, s: firstSign },
+    { p: { x: clamp(base.x - px * firstSign * 32, 20, WORLD_W - 20), y: clamp(base.y - py * firstSign * 32, 20, WORLD_H - 20) }, s: -firstSign },
+    { p: { x: clamp(base.x + ax * 20, 20, WORLD_W - 20), y: clamp(base.y + ay * 20, 20, WORLD_H - 20) }, s: firstSign },
+    { p: { x: clamp(base.x - ax * 20, 20, WORLD_W - 20), y: clamp(base.y - ay * 20, 20, WORLD_H - 20) }, s: firstSign },
+  ];
+  const clearance = p => units.reduce((m, o) => (o !== unit && !o.dead) ? Math.min(m, dist(p.x, p.y, o.x, o.y) - (o.radius + unit.radius)) : m, Infinity);
+  let pick = cands.find(c => !pointBlocked(c.p.x, c.p.y, unit.radius + 2) && clearance(c.p) >= 2);
+  if (!pick) pick = cands.reduce((best, c) => clearance(c.p) > clearance(best.p) ? c : best, cands[0]);
+  const target = pick.p;
+  const sign = pick.s;
+  unit.slideFlip = sign;
+  unit.goalShiftCount = (unit.goalShiftCount || 0) + 1;
+  setPath(unit, target.x, target.y);
+  // Prepend a retreat+slide detour: re-aiming the goal alone does not
+  // break a sandwich against two anchored units (separation cancels the
+  // radial step either way, and the direct-shortcut stall block resets
+  // the timers every 0.9s). First move outward, away from the goal, to
+  // break contact, then sideways from the retreated spot (tangential to
+  // the contact), then turn toward the shifted goal.
+  // Obstacle-free is enough for these points: requiring unit-free
+  // (probeFree) rejects the detour exactly in the sandwich case, where a
+  // neighbour sits within radius-sum of every nearby point.
+  let retreat = { x: clamp(unit.x - dx / len * 55, 20, WORLD_W - 20), y: clamp(unit.y - dy / len * 55, 20, WORLD_H - 20) };
+  if (pointBlocked(retreat.x, retreat.y, unit.radius + 2)) {
+    const alt = { x: clamp(unit.x - dx / len * 30, 20, WORLD_W - 20), y: clamp(unit.y - dy / len * 30, 20, WORLD_H - 20) };
+    retreat = pointBlocked(alt.x, alt.y, unit.radius + 2) ? null : alt;
+  }
+  const slideBase = retreat || { x: unit.x, y: unit.y };
+  const slide = { x: clamp(slideBase.x + px * sign * 40, 20, WORLD_W - 20), y: clamp(slideBase.y + py * sign * 40, 20, WORLD_H - 20) };
+  const pre = [];
+  if (retreat) pre.push(retreat);
+  if (!pointBlocked(slide.x, slide.y, unit.radius + 2) && dist(slideBase.x, slideBase.y, slide.x, slide.y) >= 8) pre.push(slide);
+  if (pre.length && unit.path && unit.path.length) unit.path = [...pre, ...unit.path];
+  // setPath cleared finalAnchor; clear the other stall timers too so the
+  // shifted leg gets a fresh 2.0s gate instead of re-firing immediately.
+  unit.escapeAnchorX = null; unit.escapeAnchorY = null; unit.escapeAnchorSince = 0;
+  unit.stuckTime = 0; unit.wpStuckTime = 0; unit.lastWpDist = Infinity; unit.stallReplanFailed = false;
+  return true; // attempt made; a failed setPath surfaces as pathFailed next frame
+}
 /* Follow path; returns true only when the stored GOAL is actually reached
    (within 12px) or the path failed (check unit.pathFailed). Path exhaustion
    alone is NOT arrival: a string-pulled path may end on a grid-cell centre
@@ -1058,6 +1187,9 @@ function followPath(unit, dt) {
     // replan from here instead of idling on the spot. Detour around the
     // last waypoint (detourAround itself never forbids the goal cell).
     const lastWp = unit.path && unit.path.length ? unit.path[unit.path.length - 1] : null;
+    // Final-approach unjam before the direct-shortcut/replan loop resets
+    // the stall gates again (see tryFinalApproachShift).
+    if (finalApproachStalled(unit, true) && tryFinalApproachShift(unit)) return false;
     // Direct-segment shortcut before any avoidCells detour: a free straight
     // segment to the final goal must not be replaced by a detour away from it.
     if (unit.goalX != null && tryDirectShortcut(unit)) return false;
@@ -1191,6 +1323,10 @@ function followPath(unit, dt) {
     unit.escapeAnchorX = unit.x; unit.escapeAnchorY = unit.y; unit.escapeAnchorSince = elapsed;
   }
   const stationary = elapsed - (unit.escapeAnchorSince || 0) >= 2.0;
+  // Final-approach unjam (final waypoint only, move/attackMove): checked
+  // before the escape/skip/stall blocks so their timer resets cannot
+  // starve the dedicated finalAnchor gate (see tryFinalApproachShift).
+  if (finalApproachStalled(unit, unit.pathIndex >= unit.path.length - 1) && tryFinalApproachShift(unit)) return false;
   // Never escape from inside the arrival radius: the skip above would
   // have idled the unit there, so escaping would move it away again.
   if (!unit.escaping && unit.stallReplanFailed && stationary && unit.goalX != null &&
@@ -1274,6 +1410,8 @@ function spawnUnit(type, team, x, y) {
     autoLumber:false, avoidNodeId:0, avoidUntil:0, replanCount:0, retryCount:0, slideDir:0,
     escaping:false, escapeCooldown:0, stallReplanFailed:false,
     escapeAnchorX:null, escapeAnchorY:null, escapeAnchorSince:0,
+    origGoalX:null, origGoalY:null, goalShiftCount:0, slideFlip:0,
+    finalAnchorX:null, finalAnchorY:null, finalAnchorSince:0,
     pathTopologyVersion:-1, avoidCell:null, repairPaid:false, repairStartHp:null, repairPaidCost:null,
     depositTarget:null, depositGoalX:null, depositGoalY:null, orderQueue: [] };
   // Spawn jitter (T2.9): up to 6 random offsets, first !pointBlocked at
@@ -1627,6 +1765,8 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   u.depositTarget = null; u.depositGoalX = null; u.depositGoalY = null;
   u.escaping = false; u.escapeCooldown = 0; u.stallReplanFailed = false;
   u.escapeAnchorX = null; u.escapeAnchorY = null; u.escapeAnchorSince = 0;
+  u.origGoalX = null; u.origGoalY = null; u.goalShiftCount = 0; u.slideFlip = 0;
+  u.finalAnchorX = null; u.finalAnchorY = null; u.finalAnchorSince = 0;
   // Any new order resets the attackMove destination (T4.1). orderAttack
   // re-captures it first when it is called from attackMove.
   u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false;
@@ -2536,10 +2676,17 @@ function updateUnit(u, dt) {
       // while carrying a load or assigned a node (delivery takes priority).
       // followPath leaves the exhausted path (pathIndex >= length) in place
       // on arrival, so an exhausted path counts as no path here.
-      if (u.goalState && u.goalX != null && u.goalY != null && (!u.path || u.pathIndex >= u.path.length) && !u.carry && !u.node &&
-          elapsed >= (u.nextPathRetry || 0) && dist(u.x, u.y, u.goalX, u.goalY) > 12) {
+      // Return to the ORIGINAL formation goal when an approach shift
+      // moved goalX/Y (origGoal persists across the return leg so a
+      // second final-approach stall still measures from the original).
+      // Gate on the return goal itself: after a shifted arrival the unit
+      // is within 12 of the shifted goalX/Y but > 12 from the original.
+      const rgx = u.origGoalX != null ? u.origGoalX : u.goalX;
+      const rgy = u.origGoalY != null ? u.origGoalY : u.goalY;
+      if (u.goalState && rgx != null && rgy != null && (!u.path || u.pathIndex >= u.path.length) && !u.carry && !u.node &&
+          elapsed >= (u.nextPathRetry || 0) && dist(u.x, u.y, rgx, rgy) > 12) {
         u.state = u.goalState;
-        if (!setPath(u, u.goalX, u.goalY)) u.nextPathRetry = elapsed + 1.5;
+        if (!setPath(u, rgx, rgy)) u.nextPathRetry = elapsed + 1.5;
         break;
       }
       // Peon carrying but with no deposit: resume delivering instead of dropping.
@@ -2659,6 +2806,11 @@ function updateProjectiles(dt) {
    and never unjams (T2.10). Units without a path split evenly. */
 function separateUnits() {
   const wpDist = u => (u.path && u.path[u.pathIndex] ? dist(u.x, u.y, u.path[u.pathIndex].x, u.path[u.pathIndex].y) : Infinity);
+  // Anchored: arrived, idle, at its formation goal. followPath leaves the
+  // exhausted path (pathIndex >= length) in place on arrival, so that counts
+  // as no path here — same sense as the return-to-goal check in idle.
+  const isAnchored = u => !!(u.state === "idle" && u.goalState && u.goalX != null && u.goalY != null &&
+    (!u.path || u.pathIndex >= u.path.length) && dist(u.x, u.y, u.goalX, u.goalY) <= 12);
   // T5.8: 32px buckets, 3x3 neighbours (any pair with d < max radius sum 32
   // is in the same or an adjacent bucket). The hash is rebuilt for EVERY
   // unit i from CURRENT positions, not once per pass: pushes earlier in
@@ -2688,6 +2840,41 @@ function separateUnits() {
       let ux, uy;
       if (d > 0) { ux = (a.x - b.x) / d; uy = (a.y - b.y) / d; }
       else { const a0 = (((a.id % 8) + (b.id % 8)) % 8) * Math.PI / 4; ux = Math.cos(a0); uy = Math.sin(a0); }
+      const aAnchored = isAnchored(a), bAnchored = isAnchored(b);
+      if (aAnchored && bAnchored) continue; // both settled at their goals: leave them
+      if (aAnchored || bAnchored) {
+        // Push the non-anchored unit by (almost) the full overlap so a
+        // settled neighbour is not dragged out of its formation goal. Pure
+        // radial push is a force-balance wedge: a unit whose goal lies past
+        // the settled neighbour steps into it and is pushed straight back
+        // forever (tryDirectShortcut keeps resetting its stall timers).
+        // A tangential slide along the contact, signed toward the mover's
+        // own goal, lets it orbit around the settled unit. Formation
+        // goals are only 28px apart (unit diameter 26), so the last unit
+        // also needs the settled neighbour to yield inside its own 12px
+        // slack: the anchored unit may take up to half the overlap, capped
+        // at 11.5px from its goal, so it never exceeds the arrival radius
+        // and return-to-goal never fires for it.
+        const mover = aAnchored ? b : a, anchored = aAnchored ? a : b, sign = aAnchored ? -1 : 1;
+        const overlap = min - d;
+        let yieldAmt = 0;
+        if (mover.state === "move" || mover.state === "attackMove") {
+          const slack = 11.5 - dist(anchored.x, anchored.y, anchored.goalX, anchored.goalY);
+          yieldAmt = slack > 0 ? Math.min(overlap * 0.5, slack) : 0;
+        }
+        mover.x += sign * ux * (overlap - yieldAmt); mover.y += sign * uy * (overlap - yieldAmt);
+        anchored.x -= sign * ux * yieldAmt; anchored.y -= sign * uy * yieldAmt;
+        if (mover.state === "move" || mover.state === "attackMove") {
+          const gx = mover.goalX - mover.x, gy = mover.goalY - mover.y;
+          const gd = Math.hypot(gx, gy);
+          if (gd > 0) {
+            const nx = sign * ux, ny = sign * uy;
+            const s = (-ny * (gx / gd) + nx * (gy / gd)) >= 0 ? 1 : -1;
+            mover.x += s * (-ny) * overlap; mover.y += s * nx * overlap;
+          }
+        }
+        continue;
+      }
       const da = wpDist(a), db = wpDist(b);
       const fa = (da !== Infinity && db !== Infinity && Math.abs(da - db) > 1) ? (da < db ? 0.25 : 0.75) : 0.5;
       a.x += ux * (min - d) * fa; a.y += uy * (min - d) * fa;
