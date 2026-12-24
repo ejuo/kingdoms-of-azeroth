@@ -832,6 +832,7 @@ function orderAttackMove(u, x, y) {
   setPath(u, p.x, p.y);
 }
 function orderAttack(u, target) {
+  if (target && target.team && target.team === u.team) return; // depth defence: never attack an ally (mines have team:null)
   u.state = "attack"; u.autoLumber = false; u.target = target; u.node = null; u.buildTarget = null; u.repairTarget = null; u.attackTimer = 0; dropLoad(u);
   u.path = null; u.repathTimer = 0; // unit targets are routed by the attack case (followPath), not a stale path
   if (target.kind === "building") {
@@ -848,6 +849,7 @@ function orderFlee(u, fromX, fromY) {
   setPath(u, p.x, p.y);
 }
 function orderBuild(unit, foundation) {
+  if (!foundation || foundation.team !== unit.team) return; // depth defence: build only own foundations
   unit.state = "build"; unit.autoLumber = false; unit.buildTarget = foundation; unit.target = null; unit.node = null; unit.repairTarget = null; dropLoad(unit);
   const p = standPointForRect(foundation, unit.x, unit.y, unit.radius + 10);
   setPath(unit, p.x, p.y);
@@ -872,8 +874,11 @@ function orderRepair(unit, building) {
   setPath(unit, p.x, p.y);
   return true;
 }
-function startProduction(building, type) {
+function startProduction(building, type, actorTeam = "blue") {
   const d = UNITS[type];
+  if (!d || !building || building.team !== actorTeam) return false;
+  const allowed = building.type === "townHall" ? ["peon"] : building.type === "barracks" ? ["footman", "archer", "knight"] : [];
+  if (!allowed.includes(type)) return false;
   if (building.underConstruction || building.queue.length >= 5) return false;
   if (!canAfford(building.team, d)) return false;
   if (foodUsed(building.team) + d.food > foodCap(building.team)) return false;
@@ -892,6 +897,10 @@ function placeBuilding(type, team, x, y) {
   else if (team === "blue") showHint("Нет свободных крестьян — здание будет ждать строителя. ПКМ по зданию с крестьянином.");
   return b;
 }
+/* Ownership model (INT-1): picking is inspection, commands are own-only.
+   Function declarations so they are hoisted for every call site above. */
+function isOwn(e) { return !!e && e.team === "blue"; }
+function ownUnits() { return selected.filter(e => e.kind === "unit" && e.team === "blue" && !e.dead); }
 function pickEntityAt(wx, wy) {
   for (let i = units.length - 1; i >= 0; i--) {
     const u = units[i];
@@ -900,21 +909,34 @@ function pickEntityAt(wx, wy) {
   }
   for (let i = buildings.length - 1; i >= 0; i--) {
     const b = buildings[i];
+    if (b.dead) continue;
+    if (!(b.team === "blue" || rectExplored(b.x - b.w/2, b.y - b.h/2, b.x + b.w/2, b.y + b.h/2))) continue;
     if (wx >= b.x - b.w/2 && wx <= b.x + b.w/2 && wy >= b.y - b.h/2 && wy <= b.y + b.h/2) return b;
   }
-  for (const m of mines) if (!m.dead && isExplored(wx, wy) && dist(wx, wy, m.x, m.y) < 38) return m;
-  for (const t of trees) if (!t.dead && dist(wx, wy, t.x, t.y) < 18) return t;
+  for (const m of mines) if (!m.dead && isExplored(m.x, m.y) && dist(wx, wy, m.x, m.y) < 38) return m;
+  for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && isExplored(t.x, t.y) && dist(wx, wy, t.x, t.y) < 18) return t;
   return null;
 }
 function pickNodeAt(wx, wy) {
-  for (const m of mines) if (!m.dead && isExplored(wx, wy) && dist(wx, wy, m.x, m.y) < 42) return m;
-  for (const t of trees) if (!t.dead && dist(wx, wy, t.x, t.y) < 18) return t;
+  for (const m of mines) if (!m.dead && m.amount > 0 && isExplored(m.x, m.y) && dist(wx, wy, m.x, m.y) < 42) return m;
+  for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && isExplored(t.x, t.y) && dist(wx, wy, t.x, t.y) < 18) return t;
   return null;
 }
 function isVisible(e) {
-  if (e.team === "blue" || e.kind === "building") return true;
+  if (e.team === "blue") return true; // buildings are gated by explored (rectExplored), not by current sight
   for (const u of units) if (u.team === "blue" && !u.dead && dist(u.x, u.y, e.x, e.y) < u.sight) return true;
   for (const b of buildings) if (b.team === "blue" && !b.dead && !b.underConstruction && dist(b.x, b.y, e.x, e.y) < 260) return true;
+  return false;
+}
+/* Explored (fog-opened) check for a rectangle: centre plus 4 corners. */
+function rectExplored(x1, y1, x2, y2) {
+  return isExplored((x1 + x2) / 2, (y1 + y2) / 2) || isExplored(x1, y1) || isExplored(x2, y1)
+      || isExplored(x1, y2) || isExplored(x2, y2);
+}
+/* Current (not merely explored) visibility for blue: unit sight + 260 of built blue buildings. */
+function isPointVisible(x, y) {
+  for (const u of units) if (u.team === "blue" && !u.dead && dist(u.x, u.y, x, y) < u.sight) return true;
+  for (const b of buildings) if (b.team === "blue" && !b.dead && !b.underConstruction && dist(b.x, b.y, x, y) < 260) return true;
   return false;
 }
 /* Explored-by-blue check for the wave warning: true when the fog mask has
@@ -1321,11 +1343,11 @@ function updateAI(dt) {
     for (const b of buildings) if (b.team==="red" && b.type==="barracks" && !b.underConstruction && b.queue.length < 3 && armyCount < armyCap) {
       const roll = Math.random();
       const want = roll < .45 ? "footman" : roll < .8 ? "archer" : (elapsed > 120 ? "knight" : "footman");
-      startProduction(b, want);
+      startProduction(b, want, "red");
     }
     // AI replaces lost peons (like a player would) — its economy stays vulnerable.
     const redPeons = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead).length;
-    if (redPeons < 6) for (const b of buildings) if (b.team==="red" && b.type==="townHall" && !b.underConstruction && b.queue.length < 2) startProduction(b, "peon");
+    if (redPeons < 6) for (const b of buildings) if (b.team==="red" && b.type==="townHall" && !b.underConstruction && b.queue.length < 2) startProduction(b, "peon", "red");
     // One lumber mill, built by a red peon like any other building.
     if (!buildings.some(b => b.team==="red" && b.type==="lumberMill") && res("red").lumber < 300)
       aiTryBuild("lumberMill", ENEMY_BASE.x - 170, ENEMY_BASE.y + 120, 115, 85);
@@ -2421,7 +2443,7 @@ function render() {
   // drawn first): a unit north of a trunk (smaller y) must slip behind the
   // canopy, otherwise every unit always renders on top of the foliage and
   // looks like it is standing inside the tree.
-  for (const s of stumps) { // felled tree: ring + short trunk, fades over 25s
+  for (const s of stumps) if (isExplored(s.x, s.y)) { // felled tree: ring + short trunk, fades over 25s
     ctx.globalAlpha = clamp(s.life / 25, 0, 1);
     ctx.fillStyle = "rgba(0,0,0,.25)"; ctx.beginPath(); ctx.ellipse(s.x, s.y+3, 11, 4, 0, 0, Math.PI*2); ctx.fill();
     ctx.fillStyle = "#6b4423"; ctx.fillRect(s.x-4, s.y-5, 8, 8);
@@ -2429,14 +2451,15 @@ function render() {
   }
   ctx.globalAlpha = 1;
   const drawables = [];
-  for (const d of decor) drawables.push({ y: d.y, draw: () => drawDecor(d) });
-  for (const t of trees) if (!t.dead) drawables.push({ y: t.y, draw: () => drawTree(t) });
-  for (const b of buildings) if (!b.dead && (b.team === "blue" || exploredGrid[Math.floor(b.y / 4) * FOG_W + Math.floor(b.x / 4)])) drawables.push({ y:b.y + b.h/2, draw:()=>drawBuilding(b) });
+  for (const d of decor) if (isExplored(d.x, d.y)) drawables.push({ y: d.y, draw: () => drawDecor(d) });
+  for (const t of trees) if (!t.dead && isExplored(t.x, t.y)) drawables.push({ y: t.y, draw: () => drawTree(t) });
+  for (const b of buildings) if (!b.dead && (b.team === "blue" || rectExplored(b.x - b.w/2, b.y - b.h/2, b.x + b.w/2, b.y + b.h/2))) drawables.push({ y:b.y + b.h/2, draw:()=>drawBuilding(b) });
   for (const p of props) { const px = p.kind === "fence" ? (p.x1 + p.x2) / 2 : p.x, py = p.kind === "fence" ? (p.y1 + p.y2) / 2 : p.y;
     if (exploredGrid[Math.floor(py / 4) * FOG_W + Math.floor(px / 4)]) drawables.push({ y: py, draw: () => drawProp(p) }); }
   for (const u of units) if (!u.dead && (u.team==="blue" || isVisible(u))) drawables.push({ y:u.y, draw:()=>drawUnit(u) });
   drawables.sort((a,b)=>a.y-b.y).forEach(d=>d.draw());
   for (const p of projectiles) {
+    if (isPointVisible(p.x, p.y)) {
     const hy = p.y - (p.arc || 0);
     if (p.trail && p.trail.length > 1) { // fading trail along the arc
       for (let i = 0; i < p.trail.length - 1; i++) {
@@ -2447,18 +2470,23 @@ function render() {
     ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; // arrow shaft along flight direction
     ctx.beginPath(); ctx.moveTo(p.x, hy); ctx.lineTo(p.x - Math.cos(p.angle || 0) * 10, hy - Math.sin(p.angle || 0) * 10); ctx.stroke();
     ctx.fillStyle = "#ffd94d"; ctx.beginPath(); ctx.arc(p.x, hy, 2, 0, Math.PI*2); ctx.fill();
+    }
   }
   if (fogExploredCanvas) ctx.drawImage(fogExploredCanvas, 0, 0, WORLD_W, WORLD_H); // explored layer first (drawn after units)
   if (fogVisibleCanvas) ctx.drawImage(fogVisibleCanvas, 0, 0, WORLD_W, WORLD_H); // current-visibility layer second
   for (const pt of particles) {
+    if (isPointVisible(pt.x, pt.y)) {
     ctx.globalAlpha = clamp(pt.life/pt.max, 0, 1); ctx.fillStyle = pt.color;
     ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI*2); ctx.fill();
+    }
   }
   for (const f of floaters) { // rising feedback: "+5 🪙", unit names, etc.
+    if (isPointVisible(f.x, f.y)) {
     ctx.globalAlpha = clamp(f.life / f.max, 0, 1);
     ctx.font = "bold 14px system-ui, sans-serif"; ctx.textAlign = "center";
     ctx.strokeStyle = "rgba(0,0,0,.85)"; ctx.lineWidth = 4; ctx.strokeText(f.text, f.x, f.y);
     ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y);
+    }
   }
   ctx.globalAlpha = 1;
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0); // screen-space vignette, then back to world space
@@ -2489,10 +2517,10 @@ function drawMinimap() {
   mctx.fillStyle = "#4d7a33"; mctx.fillRect(0,0,mini.width,mini.height);
   if (groundCanvas) mctx.drawImage(groundCanvas, 0, 0, mini.width, mini.height); // real terrain, not a flat wash
   mctx.fillStyle = "#2e5c1e";
-  for (const t of trees) if (!t.dead) mctx.fillRect(t.x*sx-1, t.y*sy-1, 2, 2);
+  for (const t of trees) if (!t.dead && isExplored(t.x, t.y)) mctx.fillRect(t.x*sx-1, t.y*sy-1, 2, 2);
   mctx.fillStyle = "#ffd94d";
-  for (const m of mines) if (!m.dead) { mctx.beginPath(); mctx.arc(m.x*sx, m.y*sy, 3.5, 0, Math.PI*2); mctx.fill(); mctx.strokeStyle = "#fff3a6"; mctx.lineWidth = 1; mctx.stroke(); }
-  for (const b of buildings) if (!b.dead) { mctx.fillStyle = TEAM_COLOR[b.team]; mctx.fillRect(b.x*sx-3, b.y*sy-3, 6, 6); mctx.strokeStyle = "rgba(255,255,255,.7)"; mctx.lineWidth = .7; mctx.strokeRect(b.x*sx-3.5, b.y*sy-3.5, 7, 7); }
+  for (const m of mines) if (!m.dead && isExplored(m.x, m.y)) { mctx.beginPath(); mctx.arc(m.x*sx, m.y*sy, 3.5, 0, Math.PI*2); mctx.fill(); mctx.strokeStyle = "#fff3a6"; mctx.lineWidth = 1; mctx.stroke(); }
+  for (const b of buildings) if (!b.dead && (b.team === "blue" || rectExplored(b.x - b.w/2, b.y - b.h/2, b.x + b.w/2, b.y + b.h/2))) { mctx.fillStyle = TEAM_COLOR[b.team]; mctx.fillRect(b.x*sx-3, b.y*sy-3, 6, 6); mctx.strokeStyle = "rgba(255,255,255,.7)"; mctx.lineWidth = .7; mctx.strokeRect(b.x*sx-3.5, b.y*sy-3.5, 7, 7); }
   for (const u of units) if (!u.dead && (u.team==="blue" || isVisible(u))) {
     mctx.fillStyle = TEAM_COLOR[u.team]; mctx.fillRect(u.x*sx-1.5, u.y*sy-1.5, 3, 3);
   }
@@ -2726,24 +2754,33 @@ function buildCommandPanel() {
     wrap.appendChild(ph);
   }
   if (selBuilding) {
-    if (selBuilding.type === "townHall" && !selBuilding.underConstruction) {
+    if (selBuilding.team === "blue" && selBuilding.type === "townHall" && !selBuilding.underConstruction) {
       wrap.appendChild(cmdButton("train:peon","Крестьянин",costHTML(UNITS.peon),"Q","train:peon"));
       addBuild("townHall"); addBuild("barracks"); addBuild("farm"); addBuild("tower"); addBuild("lumberMill");
-    } else if (selBuilding.type === "barracks" && !selBuilding.underConstruction) {
+    } else if (selBuilding.team === "blue" && selBuilding.type === "barracks" && !selBuilding.underConstruction) {
       wrap.appendChild(cmdButton("train:footman","Пехотинец",costHTML(UNITS.footman),"Q","train:footman"));
       wrap.appendChild(cmdButton("train:archer", unitName("archer","blue"), costHTML(UNITS.archer),"W","train:archer"));
       wrap.appendChild(cmdButton("train:knight", unitName("knight","blue"), costHTML(UNITS.knight),"E","train:knight"));
     } else {
       wrap.appendChild(cmdButton("noop", BUILDINGS[selBuilding.type].name, "", "", "noop"));
+      if (selBuilding.team !== "blue") {
+        const ph = document.createElement("div"); ph.className = "emptyHint";
+        ph.textContent = "Инспекция: команды недоступны";
+        wrap.appendChild(ph);
+      }
     }
-  } else if (selUnits.length) {
-    if (allPeons) {
+  } else if (ownUnits().length) {
+    if (ownUnits().every(u => u.type === "peon")) {
       addBuild("townHall"); addBuild("barracks"); addBuild("farm"); addBuild("tower"); addBuild("lumberMill");
       wrap.appendChild(cmdButton("repair", "Ремонт", "по урону", "R", "repair", { active: repairMode }));
     }
     wrap.appendChild(cmdButton("attackMove","Атака-ход","","A","attackMove", { active: pendingAttackMove }));
     wrap.appendChild(cmdButton("stop","Стоп","","S","stop"));
     wrap.appendChild(cmdButton("hold","Оборона","","H","hold"));
+  } else if (selUnits.length) {
+    const ph = document.createElement("div"); ph.className = "emptyHint";
+    ph.textContent = "Инспекция: команды недоступны";
+    wrap.appendChild(ph);
   }
   refreshCommandPanel();
 }
@@ -2766,20 +2803,22 @@ function handleCommand(action) {
   if (act === "noop") return;
   if (act === "train") {
     const b = selected[0];
-    if (b && b.kind === "building" && startProduction(b, arg)) buildCommandPanel();
+    if (b && b.kind === "building" && b.team === "blue" && startProduction(b, arg)) buildCommandPanel();
   }
-  if (act === "build") { placement = { type: arg }; pendingAttackMove = false; showHint("Выберите место для «" + BUILDINGS[arg].name + "». ПКМ — отмена."); }
-  if (act === "repair") { repairMode = true; pendingAttackMove = false; showHint("Выберите повреждённое своё здание для ремонта. ПКМ / Esc — отмена."); }
-  if (act === "attackMove") pendingAttackMove = true;
+  // build/repair/attackMove: never arm a targeting mode from a non-blue unit selection.
+  const unitOnlyNonOwn = selected.length > 0 && selected.some(e => e.kind === "unit") && !ownUnits().length;
+  if (act === "build" && !unitOnlyNonOwn) { placement = { type: arg }; pendingAttackMove = false; showHint("Выберите место для «" + BUILDINGS[arg].name + "». ПКМ — отмена."); }
+  if (act === "repair" && !unitOnlyNonOwn) { repairMode = true; pendingAttackMove = false; showHint("Выберите повреждённое своё здание для ремонта. ПКМ / Esc — отмена."); }
+  if (act === "attackMove" && !unitOnlyNonOwn) pendingAttackMove = true;
   // Stop halts movement but a carrier keeps its load and its node (idle then
   // resumes delivery); a gatherer without a load just goes idle.
-  if (act === "stop") selected.filter(e => e.kind==="unit").forEach(u => {
+  if (act === "stop") ownUnits().forEach(u => {
     u.autoLumber = false; // an explicit Stop must not be undone by the idle auto-retarget
     // Carrier: stop harvesting, keep load+node — idle then delivers it and goes idle.
     if (u.state === "gather" && u.carry > 0) { u.state="idle"; u.path=null; u.phase=null; u.repairTarget=null; return; }
     u.state="idle"; u.target=null; u.node=null; u.buildTarget=null; u.repairTarget=null; u.path=null; dropLoad(u);
   });
-  if (act === "hold") selected.filter(e => e.kind==="unit").forEach(u => { u.state="idle"; u.hold=true; u.autoLumber=false; u.repairTarget=null; });
+  if (act === "hold") ownUnits().forEach(u => { u.state="idle"; u.hold=true; u.autoLumber=false; u.repairTarget=null; });
 }
 
 /* ============================== INPUT ============================== */
@@ -2799,7 +2838,7 @@ canvas.addEventListener("mousedown", e => {
   if (e.button !== 0) return;
   mouse.down = true;
   if (pendingAttackMove) {
-    selected.filter(en => en.kind==="unit").forEach(u => orderAttackMove(u, w.x, w.y));
+    ownUnits().forEach(u => orderAttackMove(u, w.x, w.y));
     pendingAttackMove = false; return;
   }
   if (placement) {
@@ -2812,7 +2851,7 @@ canvas.addEventListener("mousedown", e => {
     repairMode = false;
     const hit = pickEntityAt(w.x, w.y);
     if (hit && hit.kind === "building" && hit.team === "blue" && !hit.underConstruction && hit.hp < hit.maxHp) {
-      const peons = selected.filter(e => e.kind === "unit" && e.type === "peon");
+      const peons = selected.filter(e => e.kind === "unit" && e.type === "peon" && e.team === "blue");
       if (peons.length) {
         let any = false; peons.forEach(u => { if (orderRepair(u, hit)) any = true; });
         if (!any) showHint("Не хватает ресурсов на ремонт.");
@@ -2847,7 +2886,7 @@ function handleRightClick(w) {
   if (placement) { placement = null; return; }
   if (repairMode) { repairMode = false; return; }
   pendingAttackMove = false;
-  const selB = selected.length === 1 && selected[0].kind === "building" ? selected[0] : null;
+  const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
   if (selB) {
     if ((selB.type === "townHall" || selB.type === "barracks") && !selB.underConstruction) {
       selB.rallyX = clamp(w.x, 20, WORLD_W-20); selB.rallyY = clamp(w.y, 20, WORLD_H-20);
@@ -2855,7 +2894,7 @@ function handleRightClick(w) {
     }
     return;
   }
-  const us = selected.filter(e => e.kind === "unit");
+  const us = ownUnits();
   if (!us.length) return;
   const enemy = pickEntityAt(w.x, w.y);
   if (enemy && enemy.team === "red") { us.forEach(u => orderAttack(u, enemy)); beep(200, .06, "square", .05); return; }
@@ -2916,8 +2955,8 @@ window.addEventListener("keydown", e => {
   keys[e.key.toLowerCase()] = true;
   if (!gameRunning || gameOver) return;
   if (e.key === "Escape") { placement = null; pendingAttackMove = false; repairMode = false; }
-  const selB = selected.length === 1 && selected[0].kind === "building" ? selected[0] : null;
-  const us = selected.filter(en => en.kind === "unit");
+  const selB = selected.length === 1 && selected[0].kind === "building" && selected[0].team === "blue" ? selected[0] : null;
+  const us = ownUnits();
   const k = e.key.toLowerCase();
   if (k === "s" && us.length) handleCommand("stop");
   if (k === "h" && us.length) handleCommand("hold");
@@ -2963,7 +3002,7 @@ let lastTime = 0, hudTimer = 0;
 function loop(ts) {
   requestAnimationFrame(loop);
   if (!lastTime) lastTime = ts;
-  let dt = Math.min(.05, (ts - lastTime) / 1000); lastTime = ts;
+  let dt = clamp((ts - lastTime) / 1000, 0, .05); lastTime = ts;
   if (gameRunning && !paused && !gameOver) {
     elapsed += dt;
     updateCamera(dt);
@@ -3013,6 +3052,33 @@ function togglePause() {
 function toggleSound() {
   soundOn = !soundOn; $("soundBtn").innerHTML = soundOn ? ICONS.soundOn : ICONS.soundOff;
 }
+/* Read-only debug handle for tests (Phase 0): snapshot only, no gameplay effect. */
+window.__debug = function () {
+  const snap = (e) => {
+    const o = { id: e.id, kind: e.kind, team: e.team !== undefined ? e.team : null, x: Math.round(e.x), y: Math.round(e.y) };
+    if (e.type) o.type = e.type;
+    if (typeof e.hp === "number") { o.hp = e.hp; o.maxHp = e.maxHp; }
+    if (e.state) o.state = e.state;
+    if (Array.isArray(e.queue)) o.queue = e.queue.slice();
+    if (typeof e.rallyX === "number") { o.rallyX = e.rallyX; o.rallyY = e.rallyY; }
+    if (typeof e.loads === "number") o.loads = e.loads;
+    if (typeof e.amount === "number") o.amount = e.amount;
+    if (e.hold !== undefined) o.hold = e.hold;
+    if (e.node) o.node = { id: e.node.id, kind: e.node.kind };
+    if (e.target) o.target = { id: e.target.id, kind: e.target.kind, team: e.target.team !== undefined ? e.target.team : null };
+    return o;
+  };
+  return {
+    elapsed, paused, gameOver, gameRunning,
+    resources: { blue: { ...resources.blue }, red: { ...resources.red } },
+    selected: selected.map(snap),
+    buildings: buildings.map(b => ({ id: b.id, type: b.type, team: b.team, x: b.x, y: b.y, hp: b.hp, maxHp: b.maxHp,
+      underConstruction: b.underConstruction, queue: b.queue.slice(), rallyX: b.rallyX, rallyY: b.rallyY })),
+    units: units.map(snap),
+    counts: { units: units.length, buildings: buildings.length, trees: trees.length, mines: mines.length },
+    cam: { ...cam }
+  };
+};
 
 /* ============================== START ============================== */
 resize();
