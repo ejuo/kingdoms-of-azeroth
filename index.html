@@ -175,7 +175,7 @@ const BUILDINGS = {
   barracks:  { name:"Казармы",      icon:"⚔️", hp:1000, w:120, h:95,  gold:175, lumber:85,  buildTime:35, food:0,  desc:"Тренирует пехоту, лучников и рыцарей." },
   farm:      { name:"Ферма",        icon:"🌾", hp:350,  w:90,  h:65,  gold:30,  lumber:60,  buildTime:18, food:8,  desc:"+8 к запасу еды." },
   tower:     { name:"Башня",        icon:"🗼", hp:650,  w:62,  h:62,  gold:50,  lumber:115, buildTime:24, food:0,  attack:{dmg:24, range:235, rate:1.3}, desc:"Стреляет стрелами по вражеским юнитам." },
-  lumberMill:{ name:"Лесопилка",    icon:"🪚", hp:800,  w:115, h:85,  gold:75,  lumber:120, buildTime:30, food:0,  desc:"Точка сброса леса: сброс здесь даёт +4 к лесу. Ближайшая точка сброса (лесопилка или Ратуша) выбирается автоматически." },
+  lumberMill:{ name:"Лесопилка",    icon:"🪚", hp:800,  w:115, h:85,  gold:75,  lumber:120, buildTime:30, food:0,  desc:"Точка сброса леса: сброс здесь даёт +2 к лесу. Ближайшая точка сброса (лесопилка или Ратуша) выбирается автоматически." },
 };
 const UNITS = {
   peon:    { name:"Крестьянин", icon:"🔨", hp:260, speed:102, dmg:6,  range:30,  rate:1.0, armor:0, gold:75,  lumber:0,   food:1, trainTime:12, sight:230, radius:12 },
@@ -231,9 +231,9 @@ let W = 0, H = 0, DPR = 1;
 let cam = { x: 0, y: 0, zoom: 1 };
 let units = [], buildings = [], trees = [], mines = [], projectiles = [], particles = [], stumps = [], floaters = []; // floaters: {x,y,vy,life,max,text,color} rising feedback texts
 /* Economy — scaled from Warcraft II (WC2: peon speed 10, 7 carrying goods;
-   lumber takes ~3x longer than gold; lumber mill is a lumber drop-off with a
+   lumber takes ~1.55× longer than gold (3.4 с против 2.2 с); lumber mill is a lumber drop-off with a
    per-drop bonus; gold mine is neutral, 25500 HP / armor 20, attackable). */
-const ECON = { goldLoad:5, lumberLoad:5, millBonus:4, goldHarvest:2.2, lumberHarvest:3.4,
+const ECON = { goldLoad:5, lumberLoad:5, millBonus:2, goldHarvest:2.2, lumberHarvest:3.4,
   carrySpeed:0.7, mineHp:3000, mineArmor:10, treeLoads:[3,5], repairTimeFactor:0.55 };
 let resources = { blue:{ gold:500, lumber:200 }, red:{ gold:500, lumber:200 } };
 let minimapPing = null;         // {x, y, t} minimap click ping
@@ -297,6 +297,13 @@ function foodCap(team) {
 function foodUsed(team) {
   return units.reduce((s,u) => s + (u.team===team && !u.dead ? (UNITS[u.type].food||0) : 0), 0);
 }
+/* Food reserved by the production queue: computed, not stored, so enqueue,
+   completion (shift+spawn), cancel and building death all stay correct. */
+function queuedFood(team) {
+  return buildings.reduce((s, b) => s + (b.team === team && !b.dead
+    ? b.queue.reduce((q, t) => q + (UNITS[t].food || 0), 0) : 0), 0);
+}
+function foodReserved(team) { return foodUsed(team) + queuedFood(team); }
 function canAfford(team, def) { return res(team).gold >= (def.gold||0) && res(team).lumber >= (def.lumber||0); }
 function pay(team, def) { res(team).gold -= (def.gold||0); res(team).lumber -= (def.lumber||0); }
 
@@ -1181,7 +1188,8 @@ function spawnUnit(type, team, x, y) {
     autoLumber:false, avoidNodeId:0, avoidUntil:0, replanCount:0, retryCount:0, slideDir:0,
     escaping:false, escapeCooldown:0, stallReplanFailed:false,
     escapeAnchorX:null, escapeAnchorY:null, escapeAnchorSince:0,
-    pathTopologyVersion:-1, avoidCell:null, repairPaid:false };
+    pathTopologyVersion:-1, avoidCell:null, repairPaid:false, repairStartHp:null, repairPaidCost:null,
+    depositTarget:null, depositGoalX:null, depositGoalY:null };
   // Spawn jitter (T2.9): up to 6 random offsets, first !pointBlocked at
   // radius+2; then iterative resolveCollision; if still blocked, fall back
   // to the nearest free point near the requested spawn.
@@ -1202,9 +1210,9 @@ function spawnBuilding(type, team, x, y, instant = false) {
   const d = BUILDINGS[type];
   bumpTopology();
   const b = { id:entityId++, kind:"building", type, team, x, y, w:d.w, h:d.h,
-    hp: instant ? d.hp : d.hp, maxHp:d.hp, radius: Math.max(d.w, d.h)/2 - 8,
+    hp: d.hp, maxHp:d.hp, radius: Math.max(d.w, d.h)/2 - 8,
     underConstruction: !instant, progress: instant ? 1 : 0,
-    buildTime: d.buildTime, builder:null, queue:[], queueTimer:0,
+    buildTime: d.buildTime, builder:null, repairer:null, queue:[], queueTimer:0,
     attackTimer:0, rallyX: x, rallyY: y + d.h/2 + 60, dead:false, flash:0 };
   buildings.push(b);
   // Default rally must not sit inside this (or any) building / obstacle:
@@ -1222,7 +1230,12 @@ function canPlace(type, x, y) {
     if (Math.abs(x-b.x) < (d.w+b.w)/2 + 34 && Math.abs(y-b.y) < (d.h+b.h)/2 + 34) return false;
   for (const t of trees) if (!t.dead && x - d.w/2 - 12 < t.x && t.x < x + d.w/2 + 12 &&
       y - d.h/2 - 12 < t.y && t.y < y + d.h/2 + 12) return false;
-  for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < d.w/2 + 50) return false;
+  // Mine check by closest point on the rectangle (not centre distance):
+  // a diagonal corner must not enter MINE_R + 12 of the mine face.
+  for (const m of mines) if (!m.dead) {
+    const cx = clamp(m.x, x - d.w/2, x + d.w/2), cy = clamp(m.y, y - d.h/2, y + d.h/2);
+    if (dist(m.x, m.y, cx, cy) < MINE_R + 12) return false;
+  }
   // Props: circles need a 12px pad around the rect; fences must keep 12px
   // segment-to-rect clearance (T2.11). Decor never blocks placement.
   for (const p of propsInRect(x - d.w/2 - 12, y - d.h/2 - 12, x + d.w/2 + 12, y + d.h/2 + 12, 0)) {
@@ -1238,6 +1251,11 @@ function findValidSpotNear(x, y, w, h) {
     const nx = x + Math.cos(a)*r*26, ny = y + Math.sin(a)*r*26;
     if (canPlaceBySize(w, h, nx, ny)) return { x:nx, y:ny };
   }
+  // Second pass: finer radial steps (13px) out to 364px (180 candidates).
+  for (let r=0; r<30; r+=2) for (let a=0; a<Math.PI*2; a += Math.PI/6) {
+    const nx = x + Math.cos(a)*r*13, ny = y + Math.sin(a)*r*13;
+    if (canPlaceBySize(w, h, nx, ny)) return { x:nx, y:ny };
+  }
   return null;
 }
 function canPlaceBySize(w, h, x, y) {
@@ -1246,7 +1264,10 @@ function canPlaceBySize(w, h, x, y) {
     if (Math.abs(x-b.x) < (w+b.w)/2 + 34 && Math.abs(y-b.y) < (h+b.h)/2 + 34) return false;
   for (const t of trees) if (!t.dead && x - w/2 - 12 < t.x && t.x < x + w/2 + 12 &&
       y - d_h(h) < t.y && t.y < y + d_h(h)) return false;
-  for (const m of mines) if (!m.dead && dist(x, y, m.x, m.y) < w/2 + 50) return false;
+  for (const m of mines) if (!m.dead) {
+    const cx = clamp(m.x, x - w/2, x + w/2), cy = clamp(m.y, y - h/2, y + h/2);
+    if (dist(m.x, m.y, cx, cy) < MINE_R + 12) return false;
+  }
   for (const p of propsInRect(x - w/2 - 12, y - d_h(h), x + w/2 + 12, y + d_h(h), 0)) {
     if (p.kind === "fence") {
       if (segRectDist(p.x1, p.y1, p.x2, p.y2, { x, y, w, h }) < 12) return false;
@@ -1415,27 +1436,46 @@ function depositApproach(u, dep) {
 /* Stand distance the unit must be within to actually work a node. */
 function nodeWorkRange(u, node) { return (node.kind === "mine" ? MINE_R : TREE_R) + u.radius + 18; }
 /* Interrupting a carrier loses the load (as in WC2/SC): move/attack/build
-   orders drop carry; only a new gather order or delivering keeps the cycle. */
+   orders drop carry; only a new gather order or delivering keeps the cycle.
+   Invariant: carry is always 0 in toNode/harvest/waitTree — a load is only
+   picked up on harvest completion, which moves the unit to toDeposit — so
+   internal pathFailed branches in those phases must NOT call dropLoad(u). */
 function dropLoad(u) { u.carry = 0; u.phase = null; }
 /* Detach a unit as builder of any foundation (no-op if not assigned). */
 function detachBuilder(u) {
   if (!u) return;
   for (const f of buildings) if (f.builder === u) f.builder = null;
 }
-/* Repair refund, called from clearOrderState BEFORE repairTarget is cleared.
-   Guarded by u.repairPaid: payment-on-arrival (Phase 3 T3.3) is what sets it.
-   Until then repairs are still paid up front, so this must stay a safe
-   no-op and never refund an upfront payment. */
-function refundRepair(u) {
-  if (!u || !u.repairPaid) return; // Phase 3 T3.3 sets repairPaid on payment-on-arrival
-  u.repairPaid = false; // T3.3: proportional refund of the unworked portion goes here
+/* Detach a repairer (payment-on-arrival, T3.3): called from clearOrderState
+   BEFORE repairTarget is cleared, and on repairer death. Refunds the
+   unrepaired portion proportionally:
+   refund = repairPaidCost * (maxHp - b.hp) / (maxHp - repairStartHp),
+   per resource with Math.floor. Guarded by u.repairPaid and by
+   repairStartHp < maxHp; no payment was made before arrival, so an
+   unpaid interruption refunds nothing. */
+function detachRepair(u) {
+  if (!u) return;
+  const b = u.repairTarget;
+  if (b && b.repairer === u) b.repairer = null;
+  if (!u.repairPaid || !b || b.dead || u.repairStartHp == null || !u.repairPaidCost) {
+    u.repairPaid = false; u.repairStartHp = null; u.repairPaidCost = null; return;
+  }
+  const denom = b.maxHp - u.repairStartHp;
+  if (denom > 0) {
+    // Clamp the unrepaired fraction to [0, 1]: further damage after payment
+    // (b.hp < repairStartHp) must not refund more than was paid.
+    const remaining = clamp(b.maxHp - b.hp, 0, denom);
+    res(u.team).gold += Math.floor(u.repairPaidCost.gold * remaining / denom);
+    res(u.team).lumber += Math.floor(u.repairPaidCost.lumber * remaining / denom);
+  }
+  u.repairPaid = false; u.repairStartHp = null; u.repairPaidCost = null;
 }
 /* Single reset point for every order: clears hold, path, targets, load and
    pathing backoff state. keepLoad/keepNode only for stop/hold delivery
    resume. Callers set their own state/targets after this. */
 function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   detachBuilder(u);
-  if (u.state === "repair") refundRepair(u); // before repairTarget is cleared
+  detachRepair(u); // before repairTarget is cleared: proportional refund if paid
   u.hold = false; u.autoLumber = false;
   u.path = null; u.pathIndex = 0; u.goalX = null; u.goalY = null;
   u.goalState = null;
@@ -1448,6 +1488,8 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   if (!keepLoad) dropLoad(u);
   u.nextPathRetry = 0; u.avoidUntil = 0; u.avoidNodeId = 0; u.retryCount = 0;
   u.avoidCell = null; u.avoidCells = []; u.repairPaid = false;
+  u.repairStartHp = null; u.repairPaidCost = null;
+  u.depositTarget = null; u.depositGoalX = null; u.depositGoalY = null;
   u.escaping = false; u.escapeCooldown = 0; u.stallReplanFailed = false;
   u.escapeAnchorX = null; u.escapeAnchorY = null; u.escapeAnchorSince = 0;
 }
@@ -1471,13 +1513,18 @@ function attemptPathRetry(u) {
   return true;
 }
 function orderGather(unit, node, auto = false) {
+  // GATH-4: reject dead/exhausted nodes before touching the current order.
+  if (!node || node.dead) return false;
+  if (node.kind === "tree" && (node.loads <= 0 || node.falling)) return false;
+  if (node.kind === "mine" && node.amount <= 0) return false;
   clearOrderState(unit);
   unit.state = "gather"; unit.node = node; unit.phase = "toNode";
   unit.autoLumber = !!auto; // explicit (right-click) orders: false; idle/AI/startup: true
   const p = nodeApproach(unit, node);
   if (!p) { unit.state = "idle"; unit.node = null; unit.phase = null; unit.pathFailed = false;
-    unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return; }
-  if (!setPath(unit, p.x, p.y)) { unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; }
+    unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return false; }
+  if (!setPath(unit, p.x, p.y)) { unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return false; }
+  return true;
 }
 /* Formation offset (T2.10): concentric rings around the clicked point —
    ring k = floor(idx/6), slot idx%6, radius 28 + k*18, angle
@@ -1531,17 +1578,21 @@ function orderFlee(u, fromX, fromY) {
   if (!setPath(u, p.x, p.y)) schedulePathRetry(u);
 }
 function orderBuild(unit, foundation) {
-  if (!foundation || foundation.team !== unit.team) return; // depth defence: build only own foundations
+  if (!foundation || !foundation.underConstruction || foundation.dead || foundation.team !== unit.team) return false;
+  // One builder per foundation: a valid builder already assigned rejects the
+  // second; a stale builder reference is cleared so the new one can claim it.
+  const cur = foundation.builder;
+  if (cur && !cur.dead && cur.state === "build" && cur.buildTarget === foundation) return false;
+  if (cur) foundation.builder = null;
   clearOrderState(unit);
-  // Stand point + successful setPath first; only then claim the foundation
-  // (T2.7). Exhaustion: stay idle, return false, back off AI re-issue.
+  foundation.builder = unit; // claim immediately; detach on failed setPath
   for (const c of workRangeStandCandidates(unit, foundation, unit.radius + 40)) {
     if (setPath(unit, c.x, c.y)) {
       unit.state = "build"; unit.buildTarget = foundation;
-      foundation.builder = unit; // claim immediately, not on arrival
       return true;
     }
   }
+  detachBuilder(unit);
   unit.state = "idle"; unit.buildTarget = null; unit.path = null;
   unit.nextPathRetry = elapsed + 2; // backoff so AI assignment does not re-issue the same peon every frame
   return false;
@@ -1559,16 +1610,23 @@ function repairCost(b) {
 function orderRepair(unit, building) {
   if (unit.type !== "peon" || !building || building.team !== unit.team || building.dead ||
       building.underConstruction || building.hp >= building.maxHp) return false;
+  // One repairer per building: b.repairer (set on arrival payment) or any
+  // unit still walking to / repairing it blocks a second order.
+  if (building.repairer && !building.repairer.dead && building.repairer.state === "repair" &&
+      building.repairer.repairTarget === building) return false;
+  if (units.some(o => o !== unit && !o.dead && o.state === "repair" && o.repairTarget === building)) return false;
   if (!canAfford(unit.team, repairCost(building))) return false;
   clearOrderState(unit);
   // Candidates + successful setPath before state; no payment here.
   for (const c of workRangeStandCandidates(unit, building, unit.radius + 40)) {
     if (setPath(unit, c.x, c.y)) {
       unit.state = "repair"; unit.repairTarget = building; unit.repairPaid = false;
+      unit.repairStartHp = null; unit.repairPaidCost = null;
       return true;
     }
   }
   unit.state = "idle"; unit.repairTarget = null; unit.path = null; unit.pathFailed = false;
+  unit.nextPathRetry = elapsed + 2; // backoff so AI assignment does not re-issue the same peon every frame
   return false; // no money spent on exhaustion
 }
 function startProduction(building, type, actorTeam = "blue") {
@@ -1578,12 +1636,23 @@ function startProduction(building, type, actorTeam = "blue") {
   if (!allowed.includes(type)) return false;
   if (building.underConstruction || building.queue.length >= 5) return false;
   if (!canAfford(building.team, d)) return false;
-  if (foodUsed(building.team) + d.food > foodCap(building.team)) return false;
+  if (foodReserved(building.team) + d.food > foodCap(building.team)) return false;
   pay(building.team, d); building.queue.push(type); beep(520, .07); return true;
 }
+/* waitingFoundations(team): foundations with no valid builder assigned. */
+function waitingFoundations(team) {
+  return buildings.filter(b => b.team === team && b.underConstruction && !b.dead &&
+    !(b.builder && !b.builder.dead && b.builder.state === "build" && b.builder.buildTarget === b));
+}
+let lastPlaceHint = ""; // set by placeBuilding when it shows a specific hint (e.g. foundation limit)
 function placeBuilding(type, team, x, y) {
   const d = BUILDINGS[type];
   if (!canAfford(team, d) || !canPlace(type, x, y)) return null;
+  // Hard limit: at most 4 foundations per team, checked before paying.
+  if (buildings.filter(b => b.team === team && b.underConstruction && !b.dead).length >= 4) {
+    if (team === "blue") { showHint("Максимум 4 фундамента одновременно — дождитесь, пока строится хотя бы одно"); lastPlaceHint = "limit"; }
+    return null;
+  }
   pay(team, d);
   const b = spawnBuilding(type, team, x, y, false);
   // Auto-assign a builder: prefer a selected idle peon, else nearest idle peon.
@@ -1664,7 +1733,12 @@ function dealDamage(target, amount, attackerTeam, attacker) {
     if (target.kind === "unit") { burst(target.x, target.y - 18, "#c94a38", 14); burst(target.x, target.y - 12, "#8a8a8a", 8); }
     else if (target.kind === "building") { burst(target.x, target.y - 10, "#a9824f", 24); burst(target.x, target.y - 20, "#e8c66a", 10); }
     else if (target.kind === "mine") burst(target.x, target.y - 10, "#ffd94d", 18);
-    if (target.kind === "mine" && target.team === "blue") showHint("Шахта разрушена!");
+    // Mines are neutral (team:null), so the hint keys on kind, not team (GATH-7).
+    if (target.kind === "mine") showHint("Шахта разрушена!");
+    // ECON-15: no refund on building death (WC2/WC3) — warn when a blue
+    // building with a queue or foundation is destroyed.
+    if (target.kind === "building" && target.team === "blue" && (target.queue.length || target.underConstruction))
+      showHint("Здание разрушено! Очередь потеряна — возврата нет.");
   }
   /* WC2: a peasant/peon's default reaction to being hit by an enemy unit is to
      flee (and lose its load); ordered to fight (state attack) or on hold it
@@ -1786,7 +1860,7 @@ function updateUnit(u, dt) {
       if (u.phase === "toNode") {
         if (followPath(u, dt)) {
           if (u.pathFailed) {
-            u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.pathFailed = false; dropLoad(u);
+            u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.pathFailed = false; // carry is 0 here by invariant (see dropLoad)
             u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
           }
           // followPath verified the goal, but a replan may have nudged it:
@@ -1794,29 +1868,32 @@ function updateUnit(u, dt) {
           if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node)) {
             const p = nodeApproach(u, node);
             if (p && setPath(u, p.x, p.y)) break; // stay in toNode, fresh free approach
-            u.state = "idle"; u.node = null; u.phase = null; u.path = null; dropLoad(u);
+            u.state = "idle"; u.node = null; u.phase = null; u.path = null;
             u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
           }
           // One harvester per tree: others wait in place instead of stealing loads.
-          const busy = node.kind === "tree" && units.some(o => o !== u && !o.dead && o.state==="gather" && o.node===node && o.phase==="harvest");
+          // Occupancy counts both harvest and toNode (GATH-2).
+          const busy = node.kind === "tree" && units.some(o => o !== u && !o.dead && o.state === "gather" &&
+            o.node === node && (o.phase === "harvest" || o.phase === "toNode"));
           if (busy) { u.phase = "waitTree"; }
           else { u.phase = "harvest"; u.harvestTimer = node.kind === "mine" ? ECON.goldHarvest : ECON.lumberHarvest; }
         }
         else if (!u.path) { // topology invalidation: re-derive the approach (T2.3)
           const p = nodeApproach(u, node);
           if (p && setPath(u, p.x, p.y)) break;
-          u.state = "idle"; u.node = null; u.phase = null; u.path = null; dropLoad(u);
+          u.state = "idle"; u.node = null; u.phase = null; u.path = null;
           u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
         }
       } else if (u.phase === "waitTree") {
         // Wait at the approach point (no repath spam every 0.4s); start as
         // soon as the active harvester on this tree steps away.
-        const busy = units.some(o => o !== u && !o.dead && o.state==="gather" && o.node===node && o.phase==="harvest");
+        const busy = units.some(o => o !== u && !o.dead && o.state === "gather" &&
+          o.node === node && (o.phase === "harvest" || o.phase === "toNode"));
         if (!busy) {
           if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node)) {
             u.phase = "toNode"; const p = nodeApproach(u, node);
             if (p && setPath(u, p.x, p.y)) break;
-            u.state = "idle"; u.node = null; u.phase = null; u.path = null; dropLoad(u);
+            u.state = "idle"; u.node = null; u.phase = null; u.path = null;
             u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3;
           } else { u.phase = "harvest"; u.harvestTimer = node.kind === "mine" ? ECON.goldHarvest : ECON.lumberHarvest; }
         }
@@ -1825,7 +1902,7 @@ function updateUnit(u, dt) {
         if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node) + 10) {
           u.phase = "toNode"; const p = nodeApproach(u, node);
           if (p && setPath(u, p.x, p.y)) break;
-          u.state = "idle"; u.node = null; u.phase = null; u.path = null; dropLoad(u);
+          u.state = "idle"; u.node = null; u.phase = null; u.path = null;
           u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
         }
         u.angle = Math.atan2(node.y - u.y, node.x - u.x);
@@ -1852,19 +1929,30 @@ function updateUnit(u, dt) {
           u.phase = "toDeposit";
           const p = depositApproach(u, dep);
           if (!p || !setPath(u, p.x, p.y)) { u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; } // keep carry+node for the idle retry
+          else { u.depositTarget = dep; u.depositGoalX = p.x; u.depositGoalY = p.y; } // GATH-1: pin the delivery target
         }
       } else if (u.phase === "toDeposit") {
         const dep = nearestDeposit(u.team, u.x, u.y, u.node ? u.node.kind : "mine");
         if (!dep) { u.state = "idle"; u.phase = null; u.path = null; break; } // keep carry+node, resume later
+        // GATH-1: if the pinned deposit died / went under construction / is
+        // no longer the nearest, do not credit it — re-approach the new dep.
+        if (!u.depositTarget) { u.depositTarget = dep; u.depositGoalX = u.goalX; u.depositGoalY = u.goalY; }
+        if (u.depositTarget.dead || u.depositTarget.underConstruction || u.depositTarget !== dep) {
+          const p = depositApproach(u, dep);
+          if (p && setPath(u, p.x, p.y)) { u.depositTarget = dep; u.depositGoalX = p.x; u.depositGoalY = p.y; break; }
+          u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; break;
+        }
         if (followPath(u, dt)) {
           if (u.pathFailed) { u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; break; } // keep node+carry; idle resumes after backoff
           // followPath returns true only at the stand goal (within 12px), so
           // accept by goal distance too: a corner stand point sits pad*sqrt(2)
           // (~31px) from the wall, above the radius+18 wall check, and the
           // rectDist-only test re-pathed to the same point forever.
-          if (rectDist(u.x, u.y, dep) > u.radius + 18 && dist(u.x, u.y, u.goalX || u.x, u.goalY || u.y) > 12) { // never deposit from across the map
+          // Credit only the pinned deposit, and only at its stand (GATH-1).
+          if (dep !== u.depositTarget ||
+              (rectDist(u.x, u.y, dep) > u.radius + 18 && dist(u.x, u.y, u.depositGoalX || u.x, u.depositGoalY || u.y) > 12)) { // never deposit from across the map
             const p = depositApproach(u, dep);
-            if (p && setPath(u, p.x, p.y)) break;
+            if (p && setPath(u, p.x, p.y)) { u.depositTarget = dep; u.depositGoalX = p.x; u.depositGoalY = p.y; break; }
             u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; break;
           }
           const isGold = u.node && u.node.kind === "mine";
@@ -1876,6 +1964,7 @@ function updateUnit(u, dt) {
           burst(dep.x, dep.y - 40, isGold ? "#ffd94d" : "#b07a3f", 8);
           addFloater(dep.x, dep.y - dep.h/2 - 14, "+" + delivered + (isGold ? " 🪙" : " 🪵") + (bonus ? " (+" + bonus + " лесопилка)" : ""), isGold ? "#ffd94d" : "#d8a860");
           u.carry = 0;
+          u.depositTarget = null; u.depositGoalX = null; u.depositGoalY = null;
           if (!u.node || u.node.dead || (u.node.kind === "mine" && u.node.amount <= 0) || (u.node.kind === "tree" && u.node.loads <= 0)) {
             u.state = "idle"; u.node = null; u.phase = null; u.path = null; break;
           }
@@ -1884,7 +1973,7 @@ function updateUnit(u, dt) {
           if (!p || !setPath(u, p.x, p.y)) { u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 2; }
         } else if (!u.path) { // topology invalidation: re-derive the deposit approach
           const p = depositApproach(u, dep);
-          if (p && setPath(u, p.x, p.y)) break;
+          if (p && setPath(u, p.x, p.y)) { u.depositTarget = dep; u.depositGoalX = p.x; u.depositGoalY = p.y; break; }
           u.state = "idle"; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 1.5; break;
         }
       }
@@ -1931,7 +2020,10 @@ function updateUnit(u, dt) {
       break; }
     case "repair": {
       const f = u.repairTarget;
-      if (!f || f.dead || f.underConstruction || f.hp >= f.maxHp) { u.state = "idle"; u.repairTarget = null; u.path = null; break; }
+      if (!f || f.dead || f.underConstruction || f.hp >= f.maxHp) {
+        detachRepair(u); // proportional refund if paid, before clearing the target
+        u.state = "idle"; u.repairTarget = null; u.path = null; break;
+      }
       u.repathTimer = Math.max(0, u.repathTimer - dt);
       if (rectDist(u.x, u.y, f) > u.radius + 40) {
         if (!u.path || u.pathIndex >= u.path.length || u.pathFailed) {
@@ -1947,10 +2039,11 @@ function updateUnit(u, dt) {
       }
       // Payment-on-arrival hook (T2.7 / T3.3): pay exactly once, on first
       // entry into work range, guarded by u.repairPaid. T3.3 completes the
-      // proportional-refund side via refundRepair(); do not pay before here.
+      // proportional-refund side via detachRepair(); do not pay before here.
       if (!u.repairPaid) {
-        if (!canAfford(u.team, repairCost(f))) { u.state = "idle"; u.repairTarget = null; u.path = null; break; }
-        pay(u.team, repairCost(f)); u.repairPaid = true;
+        const cost = repairCost(f); // priced by HP at the moment of arrival
+        if (!canAfford(u.team, cost)) { u.state = "idle"; u.repairTarget = null; u.path = null; break; } // no payment on insufficient funds
+        pay(u.team, cost); u.repairPaid = true; u.repairStartHp = f.hp; u.repairPaidCost = cost; f.repairer = u;
       }
       u.angle = Math.atan2(f.y - u.y, f.x - u.x);
       f.hp = Math.min(f.maxHp, f.hp + (f.maxHp / (f.buildTime * ECON.repairTimeFactor)) * dt);
@@ -1962,6 +2055,8 @@ function updateUnit(u, dt) {
         if (f.team === "blue" && Math.random() < .3) beep(rand(140,220), .03, "square", .015);
       }
       if (f.hp >= f.maxHp) {
+        if (f.repairer === u) f.repairer = null;
+        u.repairPaid = false; u.repairStartHp = null; u.repairPaidCost = null;
         u.state = "idle"; u.repairTarget = null; u.path = null;
         burst(f.x, f.y - f.h/2, "#ffd94d", 14);
         addFloater(f.x, f.y - f.h/2 - 14, "🔧 Отремонтировано!", "#9fd08a");
@@ -1986,7 +2081,8 @@ function updateUnit(u, dt) {
       if (u.type === "peon" && u.carry > 0 && u.node && elapsed >= (u.nextPathRetry || 0)) {
         const dep = nearestDeposit(u.team, u.x, u.y, u.node.kind);
         if (dep) { u.state = "gather"; u.phase = "toDeposit"; const p = depositApproach(u, dep);
-          if (p && setPath(u, p.x, p.y)) break; u.nextPathRetry = elapsed + 1.5; }
+          if (p && setPath(u, p.x, p.y)) { u.depositTarget = dep; u.depositGoalX = p.x; u.depositGoalY = p.y; break; }
+          u.nextPathRetry = elapsed + 1.5; }
       }
       // Lumber peon whose tree fell (or whose path failed): continue to the
       // nearest other tree instead of standing idle forever. Explicit
@@ -1994,7 +2090,7 @@ function updateUnit(u, dt) {
       // overrides a player's intent.
       if (u.type === "peon" && u.autoLumber && !u.carry && elapsed >= (u.nextPathRetry || 0)) {
         let bt = null, btd = 1e9;
-        for (const t of trees) if (!t.dead && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil)) {
+        for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil)) {
           const d = dist(u.x, u.y, t.x, t.y); if (d < btd) { btd = d; bt = t; }
         }
         if (bt) { orderGather(u, bt, true); break; }
@@ -2024,7 +2120,7 @@ function updateBuilding(b, dt) {
         if (b.team === "blue" && Math.random() < .3) beep(rand(140,220), .03, "square", .015);
       }
       if (b.progress >= 1) {
-        b.progress = 1; b.underConstruction = false; b.hp = b.maxHp;
+        b.progress = 1; b.underConstruction = false; // keep actual HP: damage taken while building persists
         if (b.builder) { b.builder.state = "idle"; b.builder.buildTarget = null; }
         b.builder = null;
         if (b.team === "blue") { beep(880, .12); beep(1174, .15); showHint(BUILDINGS[b.type].name + " готово!"); }
@@ -2124,19 +2220,27 @@ function updateAI(dt) {
     .sort((p, q) => p.hp / p.maxHp - q.hp / q.maxHp);
   for (const b of damaged) {
     if (units.some(u => u.team==="red" && u.state==="repair" && u.repairTarget === b)) continue;
-    const cand = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry &&
-        (u.state==="idle" || (u.state==="gather" && u.node && u.node.kind==="tree")))
+    // Idle peons first; tree peons only when no idle peon and no foundation
+    // is waiting for a builder. Miners are never pulled off gold. The unit
+    // stays in state="repair", so this is not re-issued every frame.
+    let cand = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry && u.state==="idle" &&
+        elapsed >= (u.nextPathRetry || 0))
       .sort((p, q) => dist(p.x, p.y, b.x, b.y) - dist(q.x, q.y, b.x, b.y))[0];
+    if (!cand && !waitingFoundations("red").length)
+      cand = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry &&
+          u.state==="gather" && u.node && u.node.kind==="tree" && elapsed >= (u.nextPathRetry || 0))
+        .sort((p, q) => dist(p.x, p.y, b.x, b.y) - dist(q.x, q.y, b.x, b.y))[0];
     if (cand && orderRepair(cand, b)) break; // one crew per tick; next tick takes the next building
   }
   // Idle enemy peons -> split: up to 4 on the nearest mine, the rest on trees
   // (the old version sent everyone to gold, so AI archers/knights starved for lumber).
-  for (const u of units) if (u.team==="red" && u.type==="peon" && u.state==="idle" && !u.carry) {
+  for (const u of units) if (u.team==="red" && u.type==="peon" && u.state==="idle" && !u.carry &&
+      elapsed >= (u.nextPathRetry || 0)) {
     const miners = units.filter(o => o.team==="red" && o.state==="gather" && o.node && o.node.kind==="mine").length;
     let bestMine=null, bd=1e9;
     for (const m of mines) if (!m.dead && m.amount > 0 && dist(u.x,u.y,m.x,m.y) < bd) { bd=dist(u.x,u.y,m.x,m.y); bestMine=m; }
     if (bestMine && miners < 4) orderGather(u, bestMine, true);
-    else { let bt=null, btd=1e9; for (const t of trees) if (!t.dead && dist(u.x,u.y,t.x,t.y) < btd) { btd=dist(u.x,u.y,t.x,t.y); bt=t; }
+    else { let bt=null, btd=1e9; for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil) && dist(u.x,u.y,t.x,t.y) < btd) { btd=dist(u.x,u.y,t.x,t.y); bt=t; }
            if (bt) orderGather(u, bt, true); else if (bestMine) orderGather(u, bestMine, true); }
   }
   if (ai.trainTimer <= 0) {
@@ -2147,25 +2251,32 @@ function updateAI(dt) {
     if (elapsed > 200 && buildings.filter(b => b.team==="red" && b.type==="barracks").length < 2)
       aiTryBuild("barracks", ENEMY_BASE.x + 220, ENEMY_BASE.y - 80, 120, 95);
     const armyCap = Math.min(26, 9 + elapsed/45);
-    const armyCount = units.filter(u => u.team==="red" && u.type!=="peon").length;
-    for (const b of buildings) if (b.team==="red" && b.type==="barracks" && !b.underConstruction && b.queue.length < 3 && armyCount < armyCap) {
+    // armyReserved: live combat units + queued combat units, incremented
+    // locally after each successful startProduction so two barracks cannot
+    // overfill the cap in one tick.
+    let armyReserved = units.filter(u => u.team==="red" && u.type!=="peon" && !u.dead).length +
+      buildings.reduce((s, b) => s + (b.team === "red" && !b.dead ? b.queue.filter(t => t !== "peon").length : 0), 0);
+    for (const b of buildings) if (b.team==="red" && b.type==="barracks" && !b.underConstruction && b.queue.length < 3 && armyReserved < armyCap) {
       const roll = Math.random();
       const want = roll < .45 ? "footman" : roll < .8 ? "archer" : (elapsed > 120 ? "knight" : "footman");
-      startProduction(b, want, "red");
+      if (startProduction(b, want, "red")) armyReserved++;
     }
     // AI replaces lost peons (like a player would) — its economy stays vulnerable.
     const redPeons = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead).length;
-    if (redPeons < 6) for (const b of buildings) if (b.team==="red" && b.type==="townHall" && !b.underConstruction && b.queue.length < 2) startProduction(b, "peon", "red");
+    const queuedPeons = buildings.reduce((s, b) => s + (b.team === "red" && !b.dead ? b.queue.filter(t => t === "peon").length : 0), 0);
+    if (redPeons + queuedPeons < 6) for (const b of buildings) if (b.team==="red" && b.type==="townHall" && !b.underConstruction && b.queue.length < 2) startProduction(b, "peon", "red");
     // One lumber mill, built by a red peon like any other building.
-    if (!buildings.some(b => b.team==="red" && b.type==="lumberMill") && res("red").lumber < 300)
+    // No lumber threshold: aiTryBuild checks canAfford itself.
+    if (!buildings.some(b => b.team==="red" && b.type==="lumberMill"))
       aiTryBuild("lumberMill", ENEMY_BASE.x - 170, ENEMY_BASE.y + 120, 115, 85);
     // Auto farm if food is full.
-    if (foodUsed("red") >= foodCap("red") - 1) aiTryBuild("farm", ENEMY_BASE.x - 160, ENEMY_BASE.y + 160, 90, 65);
+    if (foodReserved("red") >= foodCap("red") - 1) aiTryBuild("farm", ENEMY_BASE.x - 160, ENEMY_BASE.y + 160, 90, 65);
   }
   if (ai.towerTimer <= 0) {
-    ai.towerTimer = 120;
     const towers = buildings.filter(b => b.team==="red" && b.type==="tower").length;
-    if (towers < 4) aiTryBuild("tower", ENEMY_BASE.x + rand(-180,180), ENEMY_BASE.y + rand(-160,160), 62, 62);
+    if (towers >= 4) ai.towerTimer = 1e9;
+    else if (aiTryBuild("tower", ENEMY_BASE.x + rand(-180,180), ENEMY_BASE.y + rand(-160,160), 62, 62)) ai.towerTimer = 120;
+    else ai.towerTimer = 15; // backoff on failure, not the full success interval
   }
   // Fog: the AI only knows the player's base once a red unit has actually
   // seen it. Until then waves march to the midpoint to scout and fight
@@ -3095,7 +3206,8 @@ function drawBuilding(b, alpha = 1, isGhost = false) {
     drawBuildingShape(b, alpha, isGhost, false, true);
     ctx.restore();
     drawScaffold(b);
-    drawProgressBar(b.x, b.y - b.h/2 - 14, b.w, b.progress, Math.round(b.progress * 100) + "%" + (b.builder ? "  🔨" : ""));
+    drawProgressBar(b.x, b.y - b.h/2 - 14, b.w, b.progress, Math.round(b.progress * 100) + "%" +
+      ((b.builder && !b.builder.dead && b.builder.state === "build" && b.builder.buildTarget === b) ? "  🔨" : "  ⏳ ждёт"));
     return;
   }
   drawBuildingShape(b, alpha, isGhost);
@@ -3502,7 +3614,7 @@ function showHint(text) {
 function updateHUD() {
   $("resGold").textContent = Math.floor(resources.blue.gold);
   $("resLumber").textContent = Math.floor(resources.blue.lumber);
-  $("resFood").textContent = foodUsed("blue") + " / " + foodCap("blue");
+  $("resFood").textContent = foodReserved("blue") + " / " + foodCap("blue");
   $("resArmy").textContent = units.filter(u => u.team==="blue" && u.type!=="peon" && !u.dead).length;
   $("clock").textContent = fmtTime(elapsed);
   const idle = units.filter(u => u.team==="blue" && u.type==="peon" && u.state==="idle" && !u.dead).length;
@@ -3518,6 +3630,8 @@ function updateHUD() {
     infoHp.style.width = (b.hp/b.maxHp*100) + "%";
     infoText.innerHTML = "Здоровье: <b>" + Math.floor(b.hp) + " / " + b.maxHp + "</b> · Команда: " + TEAM_NAME[b.team] +
       (b.team === "blue" && !b.underConstruction && b.hp < b.maxHp ? "<br>Повреждено! ПКМ крестьянином по зданию — отремонтировать (цена пропорциональна урону)." : "") +
+      (b.underConstruction && !(b.builder && !b.builder.dead && b.builder.state === "build" && b.builder.buildTarget === b) ? "<br>⏳ Ждёт строителя — ПКМ крестьянином по зданию." : "") +
+      (b.underConstruction ? "<br>При разрушении уплаченное не возвращается" : "") +
       (b.queue.length ? "<br>Очередь: " + b.queue.map(q => unitName(q, b.team)).join(", ") : "") +
       (b.rallyX ? "<br>ПКМ по земле — задать точку сбора" : "");
     if (b.queue.length) {
@@ -3647,7 +3761,7 @@ function refreshCommandPanel() {
     const [act, arg] = btn.dataset.action.split(":");
     if (act === "train" && selBuilding) {
       const d = UNITS[arg];
-      btn.disabled = !canAfford(selBuilding.team, d) || foodUsed(selBuilding.team) + d.food > foodCap(selBuilding.team) || selBuilding.queue.length >= 5;
+      btn.disabled = !canAfford(selBuilding.team, d) || foodReserved(selBuilding.team) + d.food > foodCap(selBuilding.team) || selBuilding.queue.length >= 5;
     } else if (act === "build") {
       const d = BUILDINGS[arg];
       btn.disabled = !canAfford("blue", d);
@@ -3691,7 +3805,17 @@ function handleCommand(action) {
   }
   if (act === "train") {
     const b = selected[0];
-    if (b && b.kind === "building" && b.team === "blue" && startProduction(b, arg)) buildCommandPanel();
+    if (b && b.kind === "building" && b.team === "blue") {
+      // BAL-4: determine the refusal reason BEFORE startProduction so the
+      // player gets a specific hint; startProduction stays a clean boolean.
+      const d = UNITS[arg];
+      const allowed = b.type === "townHall" ? ["peon"] : b.type === "barracks" ? ["footman", "archer", "knight"] : [];
+      if (d && allowed.includes(arg) && !b.underConstruction && b.queue.length < 5 && canAfford(b.team, d) &&
+          foodReserved(b.team) + d.food > foodCap(b.team)) {
+        showHint("Не хватает еды! Занято " + foodReserved(b.team) + "/" + foodCap(b.team) + ", " +
+          unitName(arg, b.team) + " требует " + d.food + ". Постройте Ферму (+8).");
+      } else if (startProduction(b, arg)) buildCommandPanel();
+    }
   }
   // build/repair/attackMove: never arm a targeting mode from a non-blue unit selection.
   const unitOnlyNonOwn = selected.length > 0 && selected.some(e => e.kind === "unit") && !ownUnits().length;
@@ -3736,9 +3860,10 @@ canvas.addEventListener("mousedown", e => {
     clearModes(); return;
   }
   if (placement) {
+    lastPlaceHint = "";
     const b = placeBuilding(placement.type, "blue", w.x, w.y);
     if (b) { beep(440, .1, "square"); clearModes(); selected = [b]; }
-    else { beep(140, .15, "sawtooth", .06); showHint("Нельзя построить здесь (нет места или ресурсов)."); } // failed placement keeps the mode
+    else { beep(140, .15, "sawtooth", .06); if (!lastPlaceHint) showHint("Нельзя построить здесь (нет места или ресурсов)."); lastPlaceHint = ""; } // failed placement keeps the mode
     return;
   }
   if (repairMode) {
@@ -3796,19 +3921,22 @@ function handleRightClick(w) {
   const enemy = pickEntityAt(w.x, w.y);
   if (enemy && enemy.team === "red") { us.forEach(u => orderAttack(u, enemy)); beep(200, .06, "square", .05); return; }
   if (enemy && enemy.kind === "mine") { // neutral mine: peons mine it, others attack it (WC2: attackable, very tough)
-    us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy, false));
+    let any = false; us.filter(u => u.type === "peon").forEach(u => { if (orderGather(u, enemy, false)) any = true; });
+    if (!any && us.some(u => u.type === "peon")) showHint("Здесь нельзя добывать.");
     us.filter(u => u.type !== "peon").forEach(u => orderAttack(u, enemy));
     return;
   }
   if (enemy && enemy.kind === "tree") { // trees are chopped only, never attacked
-    us.filter(u => u.type === "peon").forEach(u => orderGather(u, enemy, false));
+    let any = false; us.filter(u => u.type === "peon").forEach(u => { if (orderGather(u, enemy, false)) any = true; });
+    if (!any && us.some(u => u.type === "peon")) showHint("Здесь нельзя рубить.");
     us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
     return;
   }
   const node = pickNodeAt(w.x, w.y);
   if (node) {
     const workers = us.filter(u => u.type === "peon");
-    workers.forEach(u => orderGather(u, node, false));
+    let any = false; workers.forEach(u => { if (orderGather(u, node, false)) any = true; });
+    if (workers.length && !any) showHint("Здесь нельзя добывать.");
     us.filter(u => u.type !== "peon").forEach((u, i) => orderMove(u, w.x, w.y, i, us.length));
     return;
   }
@@ -3913,6 +4041,9 @@ function loop(ts) {
     // and floaters keep their own filters after their update below.
     if (deadDirty) {
       deadDirty = false;
+      // Repairer death takes the same detach path as an order interruption
+      // (proportional refund) before the dead unit is compacted away.
+      for (const u of units) if (u.dead && u.repairPaid) detachRepair(u);
       units = units.filter(u => !u.dead);
       buildings = buildings.filter(b => !b.dead);
       trees = trees.filter(t => !t.dead);
