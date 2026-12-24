@@ -171,17 +171,19 @@
 /* ============================== DATA ============================== */
 const WORLD_W = 3200, WORLD_H = 2400, TILE = 40;
 const BUILDINGS = {
-  townHall:  { name:"Ратуша",       icon:"🏰", hp:2200, w:170, h:150, gold:400, lumber:300, buildTime:55, food:10, attack:{dmg:16, range:190, rate:2.0}, desc:"Сердце королевства. Тренирует крестьян, даёт еду и обороняет базу." },
-  barracks:  { name:"Казармы",      icon:"⚔️", hp:1000, w:120, h:95,  gold:175, lumber:85,  buildTime:35, food:0,  desc:"Тренирует пехоту, лучников и рыцарей." },
-  farm:      { name:"Ферма",        icon:"🌾", hp:350,  w:90,  h:65,  gold:30,  lumber:60,  buildTime:18, food:8,  desc:"+8 к запасу еды." },
-  tower:     { name:"Башня",        icon:"🗼", hp:650,  w:62,  h:62,  gold:50,  lumber:115, buildTime:24, food:0,  attack:{dmg:24, range:235, rate:1.3}, desc:"Стреляет стрелами по вражеским юнитам." },
-  lumberMill:{ name:"Лесопилка",    icon:"🪚", hp:800,  w:115, h:85,  gold:75,  lumber:120, buildTime:30, food:0,  desc:"Точка сброса леса: сброс здесь даёт +2 к лесу. Ближайшая точка сброса (лесопилка или Ратуша) выбирается автоматически." },
+  townHall:  { name:"Ратуша",       icon:"🏰", hp:2200, w:170, h:150, gold:400, lumber:300, buildTime:55, food:10, armor:6, attack:{dmg:16, range:190, rate:2.0}, desc:"Сердце королевства. Тренирует крестьян, даёт еду и обороняет базу." },
+  barracks:  { name:"Казармы",      icon:"⚔️", hp:1000, w:120, h:95,  gold:175, lumber:85,  buildTime:35, food:0,  armor:5, desc:"Тренирует пехоту, лучников и рыцарей." },
+  farm:      { name:"Ферма",        icon:"🌾", hp:350,  w:90,  h:65,  gold:30,  lumber:60,  buildTime:18, food:8,  armor:2, desc:"+8 к запасу еды." },
+  tower:     { name:"Башня",        icon:"🗼", hp:650,  w:62,  h:62,  gold:50,  lumber:115, buildTime:24, food:0,  armor:6, attack:{dmg:24, range:235, rate:1.3}, desc:"Стреляет стрелами по вражеским юнитам." },
+  lumberMill:{ name:"Лесопилка",    icon:"🪚", hp:800,  w:115, h:85,  gold:75,  lumber:120, buildTime:30, food:0,  armor:4, desc:"Точка сброса леса: сброс здесь даёт +2 к лесу. Ближайшая точка сброса (лесопилка или Ратуша) выбирается автоматически." },
 };
+// BAL-7 (§2.9): faction stats are IDENTICAL for blue and red — do not
+// differentiate by team; only names (UNIT_NAMES) differ.
 const UNITS = {
   peon:    { name:"Крестьянин", icon:"🔨", hp:260, speed:102, dmg:6,  range:30,  rate:1.0, armor:0, gold:75,  lumber:0,   food:1, trainTime:12, sight:230, radius:12 },
   footman: { name:"Пехотинец",  icon:"🛡️", hp:460, speed:112, dmg:14, range:32,  rate:1.1, armor:1, gold:135, lumber:0,   food:1, trainTime:15, sight:240, radius:13 },
-  archer:  { name:"Лучник",     icon:"🏹", hp:290, speed:112, dmg:17, range:270, rate:1.6, armor:0, gold:125, lumber:50,  food:1, trainTime:24, sight:330, radius:12, ranged:true },
-  knight:  { name:"Рыцарь",     icon:"🐎", hp:720, speed:132, dmg:26, range:34,  rate:1.3, armor:2, gold:300, lumber:160, food:2, trainTime:42, sight:250, radius:16 },
+  archer:  { name:"Лучник",     icon:"🏹", hp:350, speed:118, dmg:24, range:285, rate:1.35, armor:1, gold:130, lumber:45,  food:1, trainTime:22, sight:340, radius:12, ranged:true },
+  knight:  { name:"Рыцарь",     icon:"🐎", hp:780, speed:136, dmg:32, range:34,  rate:1.2, armor:3, gold:250, lumber:80,  food:2, trainTime:36, sight:260, radius:16 },
 };
 // Stage F1: inline SVG icon registry (viewBox 0 0 24 24, fill=currentColor, primitives only).
 const ICONS = {
@@ -261,7 +263,8 @@ let mineSprite = null;   // prerendered gold-hill sprite (100x80 logical, baked 
 let drawCtx = ctx;       // context for building helpers: main ctx, or a sprite canvas while baking
 let buildingSprites = new Map();
 let selSignature = "";
-let ai = { trainTimer: 0, waveTimer: 160, towerTimer: 120, blueBaseKnown: false, waveWarned: true, wavesSent: 0 };
+let ai = { trainTimer: 0, waveTimer: 160, towerTimer: 120, blueBaseKnown: false, waveWarned: true, wavesSent: 0,
+  defendingUntil: 0, recallTimer: 0, expansionTried: false, expansionTHPlaced: false, expansionReassignedFor: 0 };
 const PLAYER_BASE = { x: 620, y: 1150 };
 const ENEMY_BASE  = { x: 2580, y: 1150 };
 
@@ -573,10 +576,11 @@ function segRectDist(x1, y1, x2, y2, b) {
     segSegDist(x1, y1, x2, y2, rx2, ry2, rx1, ry2),
     segSegDist(x1, y1, x2, y2, rx1, ry2, rx1, ry1));
 }
-function segmentFree(x1, y1, x2, y2, clear) {
+function segmentFree(x1, y1, x2, y2, clear, exclude = null) {
+  const excluded = e => e === exclude || (Array.isArray(exclude) && exclude.includes(e));
   if (x1 < clear || y1 < clear || x2 < clear || y2 < clear ||
       x1 > WORLD_W - clear || y1 > WORLD_H - clear || x2 > WORLD_W - clear || y2 > WORLD_H - clear) return false;
-  for (const b of buildings) if (!b.dead && segRectDist(x1, y1, x2, y2, b) < clear) return false;
+  for (const b of buildings) if (!excluded(b) && !b.dead && segRectDist(x1, y1, x2, y2, b) < clear) return false;
   if (!treeIndex) buildTreeIndex();
   const reach = TREE_R + clear;
   for (let by = Math.floor((Math.min(y1, y2) - reach) / 64); by <= Math.floor((Math.max(y1, y2) + reach) / 64); by++)
@@ -584,7 +588,7 @@ function segmentFree(x1, y1, x2, y2, clear) {
       const bucket = treeIndex.get(bx + "," + by); if (!bucket) continue;
       for (const t of bucket) if (!t.dead && segPointDist(t.x, t.y, x1, y1, x2, y2) < reach) return false;
     }
-  for (const m of mines) if (!m.dead && segPointDist(m.x, m.y, x1, y1, x2, y2) < MINE_R + clear) return false;
+  for (const m of mines) if (!excluded(m) && !m.dead && segPointDist(m.x, m.y, x1, y1, x2, y2) < MINE_R + clear) return false;
   for (const p of propsInRect(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2), 24 + clear)) {
     if (p.kind === "fence") { if (segSegDist(x1, y1, x2, y2, p.x1, p.y1, p.x2, p.y2) < FENCE_HW + clear) return false; }
     else if (p.solid && segPointDist(p.x, p.y, x1, y1, x2, y2) < p.r + clear) return false;
@@ -1184,7 +1188,8 @@ function spawnUnit(type, team, x, y) {
     state:"idle", angle: rand(0, Math.PI*2), path:null, pathIndex:0, pathFailed:false,
     goalX:null, goalY:null, goalState:null, stuckTime:0, lastWpDist:Infinity, replanCooldown:0, nextPathRetry:0, repathTimer:0,
     target:null, node:null, phase:null, harvestTimer:0, carry:0, fleeTimer:0, fleeFrom:null,
-    attackTimer:0, buildTarget:null, repairTarget:null, attackStandX:0, attackStandY:0, dead:false, flash:0, hold:false,
+    attackTimer:0, losBlockTimer:0, amGoalX:null, amGoalY:null, fromAttackMove:false,
+    buildTarget:null, repairTarget:null, attackStandX:0, attackStandY:0, dead:false, flash:0, hold:false,
     autoLumber:false, avoidNodeId:0, avoidUntil:0, replanCount:0, retryCount:0, slideDir:0,
     escaping:false, escapeCooldown:0, stallReplanFailed:false,
     escapeAnchorX:null, escapeAnchorY:null, escapeAnchorSince:0,
@@ -1210,7 +1215,7 @@ function spawnBuilding(type, team, x, y, instant = false) {
   const d = BUILDINGS[type];
   bumpTopology();
   const b = { id:entityId++, kind:"building", type, team, x, y, w:d.w, h:d.h,
-    hp: d.hp, maxHp:d.hp, radius: Math.max(d.w, d.h)/2 - 8,
+    hp: d.hp, maxHp:d.hp, armor: d.armor || 0, radius: Math.max(d.w, d.h)/2 - 8,
     underConstruction: !instant, progress: instant ? 1 : 0,
     buildTime: d.buildTime, builder:null, repairer:null, queue:[], queueTimer:0,
     attackTimer:0, rallyX: x, rallyY: y + d.h/2 + 60, dead:false, flash:0 };
@@ -1405,6 +1410,36 @@ function workRangeStandCandidates(u, b, maxRectDist, excludeCurrent = false) {
     rectDist(c.x, c.y, b) <= maxRectDist &&
     (!excludeCurrent || dist(u.x, u.y, c.x, c.y) >= 12));
 }
+/* Ranged stand point (T4.2): point on the ray from the building centre
+   through the unit with rectDist == u.range, validated by
+   pointBlocked(..., radius+2). Angular offsets ±0.15 / ±0.3 rad are tried
+   in turn; last fallback is standPointForRect(..., radius+10) when free.
+   Returns null when no candidate is free — caller falls back to
+   workRangeStandCandidates. The ray distance is found by bisection on t:
+   rectDist along the ray is 0 at the centre and grows monotonically
+   once the ray leaves the rectangle. */
+function rangedStandPoint(b, u) {
+  let dx = u.x - b.x, dy = u.y - b.y;
+  const d0 = Math.hypot(dx, dy);
+  if (d0 < 0.001) { dx = 1; dy = 0; } else { dx /= d0; dy /= d0; }
+  const pointAtRange = (ang) => {
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const ux = dx * ca - dy * sa, uy = dx * sa + dy * ca;
+    let lo = 0, hi = u.range + Math.hypot(b.w / 2, b.h / 2) + 10;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      if (rectDist(b.x + ux * mid, b.y + uy * mid, b) < u.range) lo = mid; else hi = mid;
+    }
+    const t = (lo + hi) / 2;
+    return { x: b.x + ux * t, y: b.y + uy * t };
+  };
+  for (const off of [0, 0.15, -0.15, 0.3, -0.3]) {
+    const p = pointAtRange(off);
+    if (!pointBlocked(p.x, p.y, u.radius + 2)) return p;
+  }
+  const fb = standPointForRect(b, u.x, u.y, u.radius + 10);
+  return pointBlocked(fb.x, fb.y, u.radius + 2) ? null : fb;
+}
 /* Mine stand points (T2.7): rings around the mine face at
    MINE_R + radius + 6, +10, +14, +16 (base +4, +8, and capped at +16 per
    the acceptance range), full circle at 0.35 rad, validated
@@ -1492,6 +1527,10 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   u.depositTarget = null; u.depositGoalX = null; u.depositGoalY = null;
   u.escaping = false; u.escapeCooldown = 0; u.stallReplanFailed = false;
   u.escapeAnchorX = null; u.escapeAnchorY = null; u.escapeAnchorSince = 0;
+  // Any new order resets the attackMove destination (T4.1). orderAttack
+  // re-captures it first when it is called from attackMove.
+  u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false;
+  u.losBlockTimer = 0;
 }
 /* Unified pathFailed retry (T2.6): backoff 1.5, 3, 6, 6s, max 4 retries,
    then the caller goes idle. retryCount counts failed retries so far. */
@@ -1542,7 +1581,8 @@ function orderMove(u, x, y, idx = 0, n = 1) {
   u.goalState = "move";
   const off = formationOffset(idx);
   const p = sanitizeDestination(u, clamp(x + off.x, 20, WORLD_W-20), clamp(y + off.y, 20, WORLD_H-20));
-  if (!setPath(u, p.x, p.y)) schedulePathRetry(u); // T2.6: stay in "move" until the retry, not instant idle
+  if (!setPath(u, p.x, p.y)) { u.nextPathRetry = elapsed + 2; return false; } // T2.6/T4.8 backoff
+  return true;
 }
 function orderAttackMove(u, x, y, idx = 0, n = 1) {
   clearOrderState(u);
@@ -1551,13 +1591,24 @@ function orderAttackMove(u, x, y, idx = 0, n = 1) {
   // Callers aim at building centres (AI waves); sanitize to the wall, not inside.
   const off = formationOffset(idx);
   const p = sanitizeDestination(u, clamp(x + off.x, 20, WORLD_W-20), clamp(y + off.y, 20, WORLD_H-20));
-  if (!setPath(u, p.x, p.y)) schedulePathRetry(u);
+  u.amGoalX = p.x; u.amGoalY = p.y; // sanitized destination, kept for resume/leash (T4.1)
+  if (!setPath(u, p.x, p.y)) { u.nextPathRetry = elapsed + 2; return false; } // T2.6/T4.8 backoff
+  return true;
 }
 function orderAttack(u, target) {
   if (target && target.team && target.team === u.team) return; // depth defence: never attack an ally (mines have team:null)
+  // Engagement from attackMove: preserve the attackMove destination before
+  // clearOrderState resets it, and flag the attack as attackMove-born.
+  const wasAttackMove = u.state === "attackMove" && u.amGoalX != null && u.amGoalY != null;
+  const savedAmGoalX = u.amGoalX, savedAmGoalY = u.amGoalY;
   clearOrderState(u);
-  u.state = "attack"; u.target = target; u.attackTimer = 0;
+  u.state = "attack"; u.target = target; // attackTimer NOT reset (T4.4/COMBAT-9): cooldown remainder survives reorders
+  if (wasAttackMove) { u.amGoalX = savedAmGoalX; u.amGoalY = savedAmGoalY; u.fromAttackMove = true; }
   if (target.kind === "building") {
+    if (u.ranged) {
+      const sp = rangedStandPoint(target, u);
+      if (sp && setPath(u, sp.x, sp.y)) { u.attackStandX = sp.x; u.attackStandY = sp.y; return; }
+    }
     for (const c of workRangeStandCandidates(u, target, u.range + u.radius)) {
       if (setPath(u, c.x, c.y)) { u.attackStandX = c.x; u.attackStandY = c.y; return; }
     }
@@ -1741,36 +1792,92 @@ function dealDamage(target, amount, attackerTeam, attacker) {
       showHint("Здание разрушено! Очередь потеряна — возврата нет.");
   }
   /* WC2: a peasant/peon's default reaction to being hit by an enemy unit is to
-     flee (and lose its load); ordered to fight (state attack) or on hold it
-     stands. Tower fire does not trigger fleeing. */
-  if (target.kind === "unit" && target.type === "peon" && attacker && attacker.kind === "unit" &&
+      flee (and lose its load); ordered to fight (state attack) or on hold it
+     stands. COMBAT-10 (T4.4): tower/TownHall fire also triggers fleeing;
+     direction is away from the attacker's centre (building centre for
+     buildings, unit position for units). */
+  if (target.kind === "unit" && target.type === "peon" && attacker &&
+      ((attacker.kind === "unit") ||
+       (attacker.kind === "building" && BUILDINGS[attacker.type] && BUILDINGS[attacker.type].attack)) &&
       !target.hold && target.state !== "attack" && target.state !== "flee" && !target.dead) {
     orderFlee(target, attacker.x, attacker.y);
   }
 }
-function findEnemyInRange(x, y, range, team, includeBuildings) {
-  let best = null, bd = range;
+/* Two-tier selection (T4.4/COMBAT-8): tier 0 combat units, tier 1 peons,
+   tier 2 buildings (only when includeBuildings). Within a tier the smallest
+   gap wins: units dist-radius (or rectDist-radius when attackerRect is a
+   building attacker, T4.2 — rectDist < range + radius), buildings rectDist.
+   requireLOS (optional, ranged only): candidates must pass
+   segmentFree(x, y-14, cand, 6) — target building/mine excluded so a
+   shot at its own wall is not self-blocked. */
+function findEnemyInRange(x, y, range, team, includeBuildings, attackerRect = null, requireLOS = false) {
+  const hasLOS = (cx, cy) => !requireLOS || segmentFree(x, y - 14, cx, cy, 6, null);
+  const bestByTier = [null, null, null], gapByTier = [Infinity, Infinity, Infinity];
+  const consider = (tier, cand, gap) => {
+    if (gap < range && gap < gapByTier[tier]) { gapByTier[tier] = gap; bestByTier[tier] = cand; }
+  };
   // Includes harvesting peons: they are soft targets; getting hit makes them flee.
   for (const u of units) if (u.team !== team && !u.dead) {
-    const d = dist(x, y, u.x, u.y) - u.radius; if (d < bd) { bd = d; best = u; }
+    if (requireLOS && !hasLOS(u.x, u.y)) continue;
+    const gap = attackerRect ? rectDist(u.x, u.y, attackerRect) - u.radius : dist(x, y, u.x, u.y) - u.radius;
+    consider(u.type === "peon" ? 1 : 0, u, gap);
   }
   if (includeBuildings) for (const b of buildings) if (b.team !== team && !b.dead) {
-    const d = rectDist(x, y, b); if (d < bd) { bd = d; best = b; } // wall distance, not centre distance
+    if (requireLOS && !segmentFree(x, y - 14, b.x, b.y, 6, b)) continue;
+    consider(2, b, rectDist(x, y, b)); // wall distance, not centre distance
   }
-  return best;
+  return bestByTier[0] || bestByTier[1] || bestByTier[2] || null;
 }
 function fireProjectile(from, target, dmg, team) {
+  // LOS at fire time (T4.3/COMBAT-2): segmentFree with clear 6. The target
+  // building/mine and a building shooter itself are excluded — otherwise a
+  // shot at its own wall (endpoint inside the rect / on the mine face) or
+  // a tower shot starting inside its own rect would always self-block.
+  const losExclude = [];
+  if (target.kind === "building" || target.kind === "mine") losExclude.push(target);
+  if (from.kind === "building") losExclude.push(from);
+  if (!segmentFree(from.x, from.y - 14, target.x, target.y, 6, losExclude)) return false;
   // muzzle flash / bow release puff at the shooter
   particles.push({ x: from.x + rand(-4,4), y: from.y - 22, vx: rand(-12,12), vy: rand(-18,-6), life: .16, max: .16, color: "rgba(255,230,160,.85)", size: rand(2,3.5), grav: 0 });
+  const dist0 = dist(from.x, from.y - 14, target.x, target.y);
   projectiles.push({ x: from.x, y: from.y - 14, target, dmg, team, speed: 420, source: from,
-    dist0: dist(from.x, from.y - 14, target.x, target.y), traveled: 0, arc: 0, angle: 0, trail: [] });
+    dist0, traveled: 0, arc: 0, angle: 0, trail: [], life: 3.5, maxTravel: dist0 * 1.3 + 60 });
+  return true;
+}
+/* Leash for attackMove-born attacks (T4.1/COMBAT-6): while fromAttackMove
+   and the target is alive, drop it when the target is beyond sight of the
+   destination or the unit itself is beyond sight of the destination. */
+function attackMoveLeashBlocks(u, foe) {
+  if (!u.fromAttackMove || u.amGoalX == null || u.amGoalY == null || !foe || foe.dead) return false;
+  return dist(foe.x, foe.y, u.amGoalX, u.amGoalY) > u.sight ||
+         dist(u.x, u.y, u.amGoalX, u.amGoalY) > u.sight;
+}
+/* Ranged unit whose shot was refused for LOS: approach the target (stand
+   point per T4.2 for buildings) and back off repathing for 1.0s instead of
+   hammering the wall. Returns true when a path was set. */
+function approachForLOS(u, t) {
+  if (t.kind === "building" && u.ranged) {
+    const sp = rangedStandPoint(t, u);
+    if (sp && setPath(u, sp.x, sp.y)) { u.attackStandX = sp.x; u.attackStandY = sp.y; u.repathTimer = 1.0; return true; }
+    u.repathTimer = 1.0; u.path = null; u.pathFailed = false; return false;
+  }
+  if (t.kind === "mine") {
+    for (const c of mineStandCandidates(u, t)) if (setPath(u, c.x, c.y)) {
+      u.attackStandX = c.x; u.attackStandY = c.y; u.repathTimer = 1.0; return true;
+    }
+    u.repathTimer = 1.0; u.path = null; u.pathFailed = false; return false;
+  }
+  if (setPath(u, t.x, t.y)) { u.repathTimer = 1.0; return true; }
+  u.repathTimer = 1.0; return false;
 }
 
 /* ============================== UPDATES ============================== */
 function updateUnit(u, dt) {
   if (u.dead) return;
   u.flash = Math.max(0, u.flash - dt);
-  u.attackTimer = Math.max(0, u.attackTimer - dt);
+  // COMBAT-9 (T4.4): no global attackTimer tick — it ticks only in the
+  // "attack" branch, after the reachability check, so the cooldown
+  // remainder survives target loss and reorders.
   switch (u.state) {
     case "move":
       if (u.pathFailed) { // T2.6: wait for backoff, then retry — no instant idle
@@ -1793,33 +1900,65 @@ function updateUnit(u, dt) {
       break;
     case "attackMove": {
       const foe = findEnemyInRange(u.x, u.y, u.sight, u.team, true);
-      if (foe) { orderAttack(u, foe); break; }
+      // Once an attackMove-born attack has been leashed (fromAttackMove
+      // stays set on the drop), do not re-engage a foe that still
+      // violates the leash — return to the destination instead.
+      if (foe && !attackMoveLeashBlocks(u, foe)) { orderAttack(u, foe); break; }
       if (u.pathFailed) {
         if (elapsed < (u.nextPathRetry || 0)) break;
-        if (!attemptPathRetry(u)) { u.state = "idle"; u.pathFailed = false; u.path = null; u.retryCount = 0; }
+        if (!attemptPathRetry(u)) { u.state = "idle"; u.pathFailed = false; u.path = null; u.retryCount = 0; u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false; }
         break;
       }
       if (!u.path && u.goalX != null) { setPath(u, u.goalX, u.goalY); break; }
       if (followPath(u, dt)) {
         if (u.pathFailed) schedulePathRetry(u);
-        else { u.state = "idle"; u.pathFailed = false; u.retryCount = 0; }
+        else { u.state = "idle"; u.pathFailed = false; u.retryCount = 0; u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false; }
       }
       break; }
     case "attack": {
       const t = u.target;
-      if (!t || t.dead) { u.state = "idle"; u.path = null; break; }
+      if (!t || t.dead) {
+        // T4.1: an attackMove-born attack resumes to its destination.
+        if (u.fromAttackMove && u.amGoalX != null && u.amGoalY != null) {
+          u.state = "attackMove"; u.goalState = "attackMove"; u.target = null;
+          if (!setPath(u, u.amGoalX, u.amGoalY)) u.nextPathRetry = elapsed + 1.5;
+        } else { u.state = "idle"; u.path = null; }
+        break;
+      }
+      // Leash (T4.1): drop a target that has fled beyond sight of the
+      // attackMove destination (or that the unit has chased beyond it).
+      if (attackMoveLeashBlocks(u, t)) {
+        u.state = "attackMove"; u.goalState = "attackMove"; u.target = null;
+        if (!setPath(u, u.amGoalX, u.amGoalY)) u.nextPathRetry = elapsed + 1.5;
+        break;
+      }
       u.repathTimer = Math.max(0, u.repathTimer - dt);
+      u.losBlockTimer = Math.max(0, (u.losBlockTimer || 0) - dt);
+      if (u.losBlockTimer > 0) {
+        // LOS-refused shot: keep approaching a stand point (T4.3) instead
+        // of firing through the wall; repathTimer throttles re-planning.
+        if (!u.path || u.pathIndex >= u.path.length || u.pathFailed) {
+          if (u.repathTimer <= 0) approachForLOS(u, t);
+        } else followPath(u, dt);
+        break;
+      }
       if (t.kind === "building") {
         // Range is measured from the wall, not the centre: a melee unit
         // stops at the perimeter stand point instead of walking into the rect.
         if (rectDist(u.x, u.y, t) > u.range + u.radius) {
           if (!u.path || u.pathIndex >= u.path.length || u.pathFailed) {
             if (u.repathTimer <= 0) {
+              if (u.ranged) {
+                const sp = rangedStandPoint(t, u);
+                if (sp && setPath(u, sp.x, sp.y)) { u.attackStandX = sp.x; u.attackStandY = sp.y; }
+                else { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
+              } else {
               let ok = false;
               for (const c of workRangeStandCandidates(u, t, u.range + u.radius - 8, true)) {
                 if (setPath(u, c.x, c.y)) { u.attackStandX = c.x; u.attackStandY = c.y; ok = true; break; }
               }
               if (!ok) { u.repathTimer = 1.0; u.path = null; u.pathFailed = false; }
+              }
             }
           } else followPath(u, dt);
           break;
@@ -1843,9 +1982,16 @@ function updateUnit(u, dt) {
         break;
       }
       u.angle = Math.atan2(t.y - u.y, t.x - u.x);
+      // Reachable: only here does the cooldown tick (COMBAT-9).
+      u.attackTimer = Math.max(0, u.attackTimer - dt);
       if (u.attackTimer <= 0) {
-        u.attackTimer = u.rate;
-        if (u.ranged) fireProjectile(u, t, u.dmg, u.team); else { dealDamage(t, u.dmg, u.team, u); beep(180, .04, "square", .03);
+        if (u.ranged) {
+          if (fireProjectile(u, t, u.dmg, u.team)) { u.attackTimer = u.rate; }
+          else { // LOS refusal: keep cooldown, retry in 0.25s, approach a stand point
+            u.losBlockTimer = 0.25;
+            if (u.repathTimer <= 0) approachForLOS(u, t);
+          }
+        } else { u.attackTimer = u.rate; dealDamage(t, u.dmg, u.team, u); beep(180, .04, "square", .03);
           if (!t.dead) burst(t.x, t.y - (t.kind === "building" ? 12 : 22), "#ffe9a3", 4); }
       }
       break; }
@@ -2097,7 +2243,9 @@ function updateUnit(u, dt) {
       }
       // Peons do NOT auto-attack on idle (WC2: they flee when hit); military do.
       if (u.type !== "peon") {
-        const foe = findEnemyInRange(u.x, u.y, u.sight * .85, u.team, false);
+        // COMBAT-7: idle aggression radius is range+20, not sight*.85;
+        // ranged units additionally require LOS (requireLOS, T4.4/COMBAT-8).
+        const foe = findEnemyInRange(u.x, u.y, u.range + 20, u.team, false, null, !!u.ranged);
         if (foe) orderAttack(u, foe);
       }
       break; }
@@ -2142,21 +2290,44 @@ function updateBuilding(b, dt) {
   }
   const atk = BUILDINGS[b.type].attack;
   if (atk) {
-    b.attackTimer = Math.max(0, b.attackTimer - dt);
-    const foe = findEnemyInRange(b.x, b.y, atk.range, b.team, false);
-    if (foe && b.attackTimer <= 0) { b.attackTimer = atk.rate; fireProjectile(b, foe, atk.dmg, b.team); }
+    // T4.2/COMBAT-12: wall metric via attackerRect=b, includeBuildings stays
+    // false. COMBAT-9: tick only when a foe is found; reset only on a
+    // successful shot (LOS refusal keeps the cooldown).
+    const foe = findEnemyInRange(b.x, b.y, atk.range, b.team, false, b);
+    if (foe) {
+      b.attackTimer = Math.max(0, b.attackTimer - dt);
+      if (b.attackTimer <= 0 && fireProjectile(b, foe, atk.dmg, b.team)) b.attackTimer = atk.rate;
+    }
   }
+}
+/* Geometry hit test (T4.3): building — rectDist <= 5; mine — d < MINE_R+5;
+   unit — centre distance < radius+5 (as before). */
+function projectileHits(p) {
+  const t = p.target;
+  if (t.kind === "building") return rectDist(p.x, p.y, t) <= 5;
+  if (t.kind === "mine") return dist(p.x, p.y, t.x, t.y) < MINE_R + 5;
+  return dist(p.x, p.y, t.x, t.y) < (t.radius || 12) + 5;
 }
 function updateProjectiles(dt) {
   for (const p of projectiles) {
     if (!p.target || p.target.dead) { p.hit = true; continue; }
+    p.life = (p.life !== undefined ? p.life : 3.5) - dt;
+    if (p.life <= 0) { p.hit = true; continue; } // TTL expiry (T4.3)
+    if (projectileHits(p)) { dealDamage(p.target, p.dmg, p.team, p.source); p.hit = true; p.arc = 0; continue; }
     const d = dist(p.x, p.y, p.target.x, p.target.y);
-    if (d < (p.target.radius || 12) + 5) { dealDamage(p.target, p.dmg, p.team, p.source); p.hit = true; p.arc = 0; continue; }
     p.angle = Math.atan2(p.target.y - p.y, p.target.x - p.x);
     const step = Math.min(p.speed * dt, d);
-    p.x += Math.cos(p.angle) * step; p.y += Math.sin(p.angle) * step;
+    const nx = p.x + Math.cos(p.angle) * step, ny = p.y + Math.sin(p.angle) * step;
+    // In-flight LOS: blocked segment cancels the projectile without damage.
+    const losExclude = [];
+    if (p.target.kind === "building" || p.target.kind === "mine") losExclude.push(p.target);
+    if (p.source && p.source.kind === "building") losExclude.push(p.source);
+    if (!segmentFree(p.x, p.y, nx, ny, 6, losExclude)) { p.hit = true; continue; }
+    p.x = nx; p.y = ny;
     p.traveled = (p.traveled || 0) + step;
     p.arc = Math.sin(Math.PI * clamp(p.traveled / (p.dist0 || 1), 0, 1)) * 18; // parabolic arrow arc
+    if (projectileHits(p)) { dealDamage(p.target, p.dmg, p.team, p.source); p.hit = true; p.arc = 0; continue; }
+    if (p.maxTravel !== undefined && p.traveled >= p.maxTravel) { p.hit = true; continue; }
     p.trail = p.trail || []; p.trail.push({ x: p.x, y: p.y - p.arc });
     if (p.trail.length > 6) p.trail.shift();
   }
@@ -2201,17 +2372,61 @@ function aiTryBuild(type, x, y, w, h) {
   if (!spot) return false;
   return !!placeBuilding(type, "red", spot.x, spot.y);
 }
+/* Squad split by type (T4.7): attackers are drawn round-robin archers ->
+   footmen -> knights (within a type, highest HP first), so the wave always
+   carries a mix instead of only the spawn-order tail; defenders are the
+   remainder, knights first. */
+function pickAttackers(squad, n) {
+  const byType = { archer: [], footman: [], knight: [] };
+  for (const u of squad) if (byType[u.type]) byType[u.type].push(u);
+  for (const k of Object.keys(byType)) byType[k].sort((a, b) => b.hp - a.hp);
+  const picked = [], taken = new Set();
+  let progressed = true;
+  while (picked.length < n && progressed) {
+    progressed = false;
+    for (const t of ["archer", "footman", "knight"]) {
+      if (picked.length >= n) break;
+      const next = byType[t].find(u => !taken.has(u));
+      if (next) { taken.add(next); picked.push(next); progressed = true; }
+    }
+  }
+  if (picked.length < n) // remainder by HP if a type ran dry early
+    squad.filter(u => !taken.has(u)).sort((a, b) => b.hp - a.hp)
+      .forEach(u => { if (picked.length < n) { taken.add(u); picked.push(u); } });
+  const defenders = squad.filter(u => !taken.has(u))
+    .sort((a, b) => ((b.type === "knight") - (a.type === "knight")) || b.hp - a.hp);
+  return { attackers: picked, defenders };
+}
+/* Expansion Town Hall spot (T4.9): wider ring search than findValidSpotNear
+   (the contested mines sit in dense forest, so a 170x150 Town Hall rarely
+   fits within 390px), anchored at mine + (0, 180) and expanding to 728px. */
+function findExpansionSpot(mine) {
+  const ax = mine.x, ay = mine.y + 180;
+  for (let r = 0; r < 29; r++) for (let a = 0; a < Math.PI * 2; a += Math.PI / 16) {
+    const nx = ax + Math.cos(a) * r * 26, ny = ay + Math.sin(a) * r * 26;
+    if (canPlaceBySize(170, 150, nx, ny)) return { x: nx, y: ny };
+  }
+  return null;
+}
 function updateAI(dt) {
   ai.trainTimer -= dt; ai.waveTimer -= dt; ai.towerTimer -= dt;
   // Assign builders to foundations first, so the idle/gather logic below does
   // not send a peon back to work while a foundation waits for him.
   for (const f of buildings.filter(b => b.team === "red" && b.underConstruction)) {
     if (f.builder) continue;
-    const cand = units.filter(u => u.team === "red" && u.type === "peon" && !u.dead &&
+    let cand = units.filter(u => u.team === "red" && u.type === "peon" && !u.dead &&
         (u.state === "idle" || (u.state === "gather" && u.node && u.node.kind === "tree")) &&
-        u.state !== "build" && !(u.state === "build" && u.buildTarget === f) &&
+        !u.buildTarget && u.state !== "build" && u.state !== "repair" &&
         elapsed >= (u.nextPathRetry || 0) && !u.pathFailed)
       .sort((p, q) => dist(p.x, p.y, f.x, f.y) - dist(q.x, q.y, f.x, f.y))[0];
+    // Intercept a miner only when no idle/tree peon is free and miners > 3 (T4.8).
+    if (!cand) {
+      const miners = units.filter(u => u.team === "red" && u.type === "peon" && !u.dead && !u.carry &&
+          u.state === "gather" && u.node && u.node.kind === "mine" &&
+          elapsed >= (u.nextPathRetry || 0) && !u.pathFailed)
+        .sort((p, q) => dist(p.x, p.y, f.x, f.y) - dist(q.x, q.y, f.x, f.y));
+      if (miners.length > 3) cand = miners[0];
+    }
     if (cand) orderBuild(cand, f);
   }
   // Repair damaged red buildings first, with the same rules as the player:
@@ -2221,45 +2436,119 @@ function updateAI(dt) {
   for (const b of damaged) {
     if (units.some(u => u.team==="red" && u.state==="repair" && u.repairTarget === b)) continue;
     // Idle peons first; tree peons only when no idle peon and no foundation
-    // is waiting for a builder. Miners are never pulled off gold. The unit
-    // stays in state="repair", so this is not re-issued every frame.
+    // is waiting for a builder. Miners are never pulled off gold except as
+    // a last resort when miners > 3 (T4.8). The unit stays in
+    // state="repair", so this is not re-issued every frame.
     let cand = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry && u.state==="idle" &&
-        elapsed >= (u.nextPathRetry || 0))
+        !u.pathFailed && elapsed >= (u.nextPathRetry || 0))
       .sort((p, q) => dist(p.x, p.y, b.x, b.y) - dist(q.x, q.y, b.x, b.y))[0];
     if (!cand && !waitingFoundations("red").length)
       cand = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry &&
-          u.state==="gather" && u.node && u.node.kind==="tree" && elapsed >= (u.nextPathRetry || 0))
+          u.state==="gather" && u.node && u.node.kind==="tree" && !u.pathFailed && elapsed >= (u.nextPathRetry || 0))
         .sort((p, q) => dist(p.x, p.y, b.x, b.y) - dist(q.x, q.y, b.x, b.y))[0];
+    if (!cand) {
+      const miners = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry &&
+          u.state==="gather" && u.node && u.node.kind==="mine" && !u.pathFailed && elapsed >= (u.nextPathRetry || 0))
+        .sort((p, q) => dist(p.x, p.y, b.x, b.y) - dist(q.x, q.y, b.x, b.y));
+      if (miners.length > 3) cand = miners[0];
+    }
     if (cand && orderRepair(cand, b)) break; // one crew per tick; next tick takes the next building
   }
+  // Builder reserve (T4.8): a foundation waiting, food at cap-1, or a damaged
+  // building all mean a free peon must stay available for work.
+  const reserveNeeded = waitingFoundations("red").length > 0 ||
+    foodReserved("red") >= foodCap("red") - 1 ||
+    buildings.some(b => b.team === "red" && !b.dead && !b.underConstruction && b.hp < b.maxHp * 0.8);
   // Idle enemy peons -> split: up to 4 on the nearest mine, the rest on trees
   // (the old version sent everyone to gold, so AI archers/knights starved for lumber).
   for (const u of units) if (u.team==="red" && u.type==="peon" && u.state==="idle" && !u.carry &&
       elapsed >= (u.nextPathRetry || 0)) {
     const miners = units.filter(o => o.team==="red" && o.state==="gather" && o.node && o.node.kind==="mine").length;
+    const nonMiners = units.filter(o => o.team==="red" && o.type==="peon" && !o.dead &&
+        !(o.state === "gather" && o.node && o.node.kind === "mine")).length;
     let bestMine=null, bd=1e9;
     for (const m of mines) if (!m.dead && m.amount > 0 && dist(u.x,u.y,m.x,m.y) < bd) { bd=dist(u.x,u.y,m.x,m.y); bestMine=m; }
-    if (bestMine && miners < 4) orderGather(u, bestMine, true);
+    // Do not mine if that would leave <= 1 non-miner peon while a reserve is needed.
+    if (bestMine && miners < 4 && !(reserveNeeded && (nonMiners - 1) <= 1)) orderGather(u, bestMine, true);
     else { let bt=null, btd=1e9; for (const t of trees) if (!t.dead && !t.falling && t.loads > 0 && !(t.id === u.avoidNodeId && elapsed < u.avoidUntil) && dist(u.x,u.y,t.x,t.y) < btd) { btd=dist(u.x,u.y,t.x,t.y); bt=t; }
            if (bt) orderGather(u, bt, true); else if (bestMine) orderGather(u, bestMine, true); }
   }
   if (ai.trainTimer <= 0) {
     ai.trainTimer = 1.5;
-    // AI second barracks only after 200s, so the player gets a real first window.
-    // Checked BEFORE army training: otherwise gold is always spent on units
-    // and the 175-gold threshold is never reached.
-    if (elapsed > 200 && buildings.filter(b => b.team==="red" && b.type==="barracks").length < 2)
-      aiTryBuild("barracks", ENEMY_BASE.x + 220, ENEMY_BASE.y - 80, 120, 95);
-    const armyCap = Math.min(26, 9 + elapsed/45);
+    // Second Town Hall expansion (T4.9): from 765s with a real army. Attempted
+    // before farm/barracks so the 2-foundation cap cannot starve it.
+    const armyCap = Math.min(elapsed >= 765 ? 30 : 26, 9 + elapsed/45);
+    const armyLiveQueued = units.filter(u => u.team==="red" && u.type!=="peon" && !u.dead).length +
+      buildings.reduce((s, b) => s + (b.team === "red" && !b.dead ? b.queue.filter(t => t !== "peon").length : 0), 0);
+    const expansionTH = buildings.find(b => b.team==="red" && b.type==="townHall" && !b.dead &&
+      dist(b.x, b.y, ENEMY_BASE.x, ENEMY_BASE.y) > 300);
+    // expansionTried resets only when a built expansion Town Hall is destroyed.
+    if (ai.expansionTried && ai.expansionTHPlaced && !expansionTH) { ai.expansionTried = false; ai.expansionTHPlaced = false; }
+    if (elapsed >= 765 && armyCap >= 26 && armyLiveQueued >= 24 && !expansionTH) {
+      const contested = mines.filter(m => !m.dead && m.amount > 0 &&
+          dist(m.x, m.y, PLAYER_BASE.x, PLAYER_BASE.y) > 500 && dist(m.x, m.y, ENEMY_BASE.x, ENEMY_BASE.y) > 500 &&
+          !buildings.some(b => b.type === "townHall" && !b.dead && dist(b.x, b.y, m.x, m.y) <= 250))
+        .sort((a, b) => dist(a.x, a.y, ENEMY_BASE.x, ENEMY_BASE.y) - dist(b.x, b.y, ENEMY_BASE.x, ENEMY_BASE.y));
+      if (!contested.length) {
+        if (!ai.expansionTried) { // both contested mines occupied/exhausted: fallback
+          if (buildings.filter(b => b.team==="red" && b.type==="barracks").length < 3)
+            aiTryBuild("barracks", ENEMY_BASE.x + 380, ENEMY_BASE.y + 80, 120, 95);
+          ai.expansionTried = true;
+        }
+      } else if (res("red").gold >= 400 && res("red").lumber >= 300 &&
+          units.some(u => u.team === "red" && u.type === "peon" && !u.dead &&
+            (u.state === "idle" || (u.state === "gather" && u.node && u.node.kind === "tree")))) {
+        const spot = findExpansionSpot(contested[0]);
+        if (spot && !buildings.some(b => b.team === "red" && b.type === "townHall" && b.underConstruction) &&
+            buildings.filter(b => b.team === "red" && b.underConstruction).length < 2 &&
+            placeBuilding("townHall", "red", spot.x, spot.y)) ai.expansionTHPlaced = true;
+      }
+    }
+    // Farm FIRST (T4.8), before the army: otherwise food stays capped and
+    // startProduction starves.
+    if (foodReserved("red") >= foodCap("red") - 1) aiTryBuild("farm", ENEMY_BASE.x - 160, ENEMY_BASE.y + 160, 90, 65);
+    // First barracks from the first train tick (T4.9: AI compensates by logic,
+    // not by instant buildings); elapsed > 200 gates only the second.
+    const barracksCount = buildings.filter(b => b.team==="red" && b.type==="barracks").length;
+    if (barracksCount === 0) aiTryBuild("barracks", ENEMY_BASE.x + 220, ENEMY_BASE.y - 80, 120, 95);
+    else if (elapsed > 200 && barracksCount < 2) aiTryBuild("barracks", ENEMY_BASE.x + 220, ENEMY_BASE.y - 80, 120, 95);
+    // After expansion completes, nearestDeposit picks the second Town Hall up
+    // automatically; reassign 2 !carry tree peons to the contested mine (once).
+    const completedExpansionTH = buildings.find(b => b.team==="red" && b.type==="townHall" && !b.dead &&
+      !b.underConstruction && dist(b.x, b.y, ENEMY_BASE.x, ENEMY_BASE.y) > 300);
+    if (completedExpansionTH && ai.expansionReassignedFor !== completedExpansionTH.id) {
+      ai.expansionReassignedFor = completedExpansionTH.id;
+      const mine = [...mines].filter(m => !m.dead && m.amount > 0)
+        .sort((a, b) => dist(a.x, a.y, completedExpansionTH.x, completedExpansionTH.y) -
+                        dist(b.x, b.y, completedExpansionTH.x, completedExpansionTH.y))[0];
+      if (mine) {
+        let reassigned = 0;
+        const treePeons = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead && !u.carry &&
+            u.state === "gather" && u.node && u.node.kind === "tree")
+          .sort((a, b) => dist(a.x, a.y, mine.x, mine.y) - dist(b.x, b.y, mine.x, mine.y));
+        for (const u of treePeons) { if (reassigned >= 2) break; if (orderGather(u, mine, true)) reassigned++; }
+      }
+    }
     // armyReserved: live combat units + queued combat units, incremented
     // locally after each successful startProduction so two barracks cannot
     // overfill the cap in one tick.
     let armyReserved = units.filter(u => u.team==="red" && u.type!=="peon" && !u.dead).length +
       buildings.reduce((s, b) => s + (b.team === "red" && !b.dead ? b.queue.filter(t => t !== "peon").length : 0), 0);
     for (const b of buildings) if (b.team==="red" && b.type==="barracks" && !b.underConstruction && b.queue.length < 3 && armyReserved < armyCap) {
-      const roll = Math.random();
-      const want = roll < .45 ? "footman" : roll < .8 ? "archer" : (elapsed > 120 ? "knight" : "footman");
-      if (startProduction(b, want, "red")) armyReserved++;
+      // Deficit training (T4.7): largest deficit against target proportions
+      // (live + queued). Knight only after 120s; resource gates exclude knights.
+      const counts = { footman: 0, archer: 0, knight: 0 };
+      for (const u of units) if (u.team === "red" && !u.dead && counts[u.type] !== undefined) counts[u.type]++;
+      for (const ob of buildings) if (ob.team === "red" && !ob.dead)
+        for (const t of ob.queue) if (counts[t] !== undefined) counts[t]++;
+      const total = counts.footman + counts.archer + counts.knight;
+      const targets = elapsed >= 120 ? { footman: .45, archer: .35, knight: .20 } : { footman: .65, archer: .35, knight: 0 };
+      const deficits = ["footman", "archer", "knight"]
+        .filter(t => elapsed >= 120 || t !== "knight")
+        .filter(t => !(res("red").lumber < 80 || res("red").gold < 300) || t !== "knight")
+        .map(t => ({ t, d: targets[t] * total - counts[t] }))
+        .sort((a, b) => b.d - a.d);
+      for (const e of deficits) if (startProduction(b, e.t, "red")) { armyReserved++; break; }
     }
     // AI replaces lost peons (like a player would) — its economy stays vulnerable.
     const redPeons = units.filter(u => u.team==="red" && u.type==="peon" && !u.dead).length;
@@ -2269,69 +2558,128 @@ function updateAI(dt) {
     // No lumber threshold: aiTryBuild checks canAfford itself.
     if (!buildings.some(b => b.team==="red" && b.type==="lumberMill"))
       aiTryBuild("lumberMill", ENEMY_BASE.x - 170, ENEMY_BASE.y + 120, 115, 85);
-    // Auto farm if food is full.
-    if (foodReserved("red") >= foodCap("red") - 1) aiTryBuild("farm", ENEMY_BASE.x - 160, ENEMY_BASE.y + 160, 90, 65);
   }
   if (ai.towerTimer <= 0) {
     const towers = buildings.filter(b => b.team==="red" && b.type==="tower").length;
-    if (towers >= 4) ai.towerTimer = 1e9;
-    else if (aiTryBuild("tower", ENEMY_BASE.x + rand(-180,180), ENEMY_BASE.y + rand(-160,160), 62, 62)) ai.towerTimer = 120;
-    else ai.towerTimer = 15; // backoff on failure, not the full success interval
+    // Escalation (T4.9): up to 6 towers after 765s (4 at home + 2 at expansion).
+    const maxTowers = elapsed >= 765 ? 6 : 4;
+    if (towers >= maxTowers) ai.towerTimer = 1e9;
+    else {
+      const expansionTH = buildings.find(b => b.team==="red" && b.type==="townHall" && !b.dead &&
+        dist(b.x, b.y, ENEMY_BASE.x, ENEMY_BASE.y) > 300);
+      const tx = (towers >= 4 && expansionTH) ? expansionTH.x + rand(-160, 160) : ENEMY_BASE.x + rand(-180, 180);
+      const ty = (towers >= 4 && expansionTH) ? expansionTH.y + rand(-140, 140) : ENEMY_BASE.y + rand(-160, 160);
+      if (aiTryBuild("tower", tx, ty, 62, 62)) ai.towerTimer = 120;
+      else ai.towerTimer = 15; // backoff on failure, not the full success interval
+    }
   }
   // Fog: the AI only knows the player's base once a red unit has actually
   // seen it. Until then waves march to the midpoint to scout and fight
   // whatever they bump into (attackMove engages on sight), not straight
   // to the Town Hall.
-  if (!ai.blueBaseKnown && units.some(u => u.team==="red" && !u.dead &&
-      dist(u.x, u.y, PLAYER_BASE.x, PLAYER_BASE.y) < 380)) ai.blueBaseKnown = true;
-  if (ai.waveTimer <= 0) {
-    ai.waveTimer = rand(65, 90);
-    const squad = units.filter(u => u.team==="red" && u.type!=="peon" && !u.dead && u.state!=="gather");
-    let target = null;
-    if (ai.blueBaseKnown) target = buildings.find(b => b.team==="blue" && b.type==="townHall") || buildings.find(b => b.team==="blue");
-    else {
-      const visible = buildings.filter(b => b.team==="blue" && !b.dead && seenByTeam(b, "red"))
-        .sort((p, q) => dist(p.x, p.y, ENEMY_BASE.x, ENEMY_BASE.y) - dist(q.x, q.y, ENEMY_BASE.x, ENEMY_BASE.y))[0];
-      // Progressive advance: each wave pushes a little further along the
-      // red->blue axis (50%, 65%, 80%, 90%...) until a unit actually sees
-      // the base. Otherwise the first wave would stall at the midpoint
-      // forever and the player's base would never be threatened.
-      const f = Math.min(0.9, 0.5 + 0.15 * ai.wavesSent);
-      target = visible || { x: ENEMY_BASE.x + (PLAYER_BASE.x - ENEMY_BASE.x) * f,
-                            y: ENEMY_BASE.y + (PLAYER_BASE.y - ENEMY_BASE.y) * f }; ai.wavesSent++;
+  // Threshold is the observer's own sight (230-330, or 260 for built
+  // buildings), not a fixed distance; latch, never reset (T4.6).
+  const blueTH = buildings.find(b => b.team === "blue" && b.type === "townHall" && !b.dead);
+  if (!ai.blueBaseKnown && blueTH && seenByTeam(blueTH, "red")) ai.blueBaseKnown = true;
+  // Defense recall (T4.7): checked every 0.5s, only blue units red can
+  // currently see. Threat: blue combat unit within 450px of ENEMY_BASE, or
+  // a red Town Hall below 85% HP, or a blue unit within 350px of it.
+  ai.recallTimer -= dt;
+  if (ai.recallTimer <= 0) {
+    ai.recallTimer = 0.5;
+    const redTH = buildings.find(b => b.team === "red" && b.type === "townHall" && !b.dead);
+    const seenBlue = units.filter(u => u.team === "blue" && !u.dead && seenByTeam(u, "red"));
+    let threat = null;
+    for (const u of seenBlue) {
+      if ((u.type !== "peon" && dist(u.x, u.y, ENEMY_BASE.x, ENEMY_BASE.y) <= 450) ||
+          (redTH && dist(u.x, u.y, redTH.x, redTH.y) <= 350)) {
+        if (!threat || dist(u.x, u.y, ENEMY_BASE.x, ENEMY_BASE.y) < dist(threat.x, threat.y, ENEMY_BASE.x, ENEMY_BASE.y)) threat = u;
+      }
     }
-    if (target && squad.length >= 5) {
-      // Never send the whole army: ~35% stays home as defenders (idle
-      // auto-engage covers the base), the rest attack. This makes the
-      // player's push a real fight instead of a walk into an empty base.
-      const attackers = Math.max(4, Math.ceil(squad.length * 0.65));
-      squad.slice(0, attackers).forEach((u, i) => orderAttackMove(u, target.x, target.y, i, attackers));
-      squad.slice(attackers).forEach((u, i) => orderMove(u, ENEMY_BASE.x + (i % 2 ? 120 : -120), ENEMY_BASE.y + 140, i, squad.length - attackers));
-      ai.waveWarned = false;
+    if (!threat && redTH && redTH.hp < redTH.maxHp * 0.85) threat = redTH;
+    if (threat) {
+      const pool = units.filter(u => u.team === "red" && u.type !== "peon" && !u.dead &&
+        (u.state === "attackMove" || u.state === "move") && u.state !== "attack" &&
+        dist(u.x, u.y, ENEMY_BASE.x, ENEMY_BASE.y) > 300);
+      let sent = 0;
+      for (const u of pool) if (orderAttackMove(u, threat.x, threat.y)) sent++;
+      if (sent) { ai.waveTimer = Math.max(ai.waveTimer, 25); ai.defendingUntil = elapsed + 15; }
     }
   }
-  // Warning parity with a perfect-info bot: once a launched wave is visible
-  // to the player (sight or explored fog), say so once.
+  if (ai.waveTimer <= 0) {
+    // Wave sending suppressed while defending and a visible threat stays
+    // within 600px of ENEMY_BASE (T4.7 anti-conflict); recheck next frame.
+    const threatNear = units.some(u => u.team === "blue" && !u.dead &&
+      dist(u.x, u.y, ENEMY_BASE.x, ENEMY_BASE.y) <= 600 && seenByTeam(u, "red"));
+    if (elapsed < (ai.defendingUntil || 0) && threatNear) {
+      // suppressed — waveTimer stays <= 0
+    } else {
+      const squad = units.filter(u => u.team==="red" && u.type!=="peon" && !u.dead && u.state!=="gather" &&
+          elapsed >= (u.nextPathRetry || 0)); // T4.8: skip units still in path backoff
+      let target = null;
+      if (ai.blueBaseKnown) target = buildings.find(b => b.team==="blue" && b.type==="townHall" && !b.dead) || buildings.find(b => b.team==="blue" && !b.dead);
+      else {
+        const visible = buildings.filter(b => b.team==="blue" && !b.dead && seenByTeam(b, "red"))
+          .sort((p, q) => dist(p.x, p.y, ENEMY_BASE.x, ENEMY_BASE.y) - dist(q.x, q.y, ENEMY_BASE.x, ENEMY_BASE.y))[0];
+        // Progressive advance: each wave pushes a little further along the
+        // red->blue axis (50%, 65%, 80%, 90%...) until a unit actually sees
+        // the base. Otherwise the first wave would stall at the midpoint
+        // forever and the player's base would never be threatened.
+        const f = Math.min(0.9, 0.5 + 0.15 * ai.wavesSent);
+        target = visible || { x: ENEMY_BASE.x + (PLAYER_BASE.x - ENEMY_BASE.x) * f,
+                              y: ENEMY_BASE.y + (PLAYER_BASE.y - ENEMY_BASE.y) * f };
+      }
+      if (target && squad.length >= 5) {
+        // Never send the whole army: ~35% stays home as defenders (idle
+        // auto-engage covers the base), the rest attack — 75% after 765s
+        // (T4.9 escalation). This makes the player's push a real fight
+        // instead of a walk into an empty base.
+        const attackers = Math.max(4, Math.ceil(squad.length * (elapsed >= 765 ? 0.75 : 0.65)));
+        const { attackers: atkList, defenders } = pickAttackers(squad, attackers);
+        let sent = 0;
+        atkList.forEach((u, i) => { if (orderAttackMove(u, target.x, target.y, i, atkList.length)) sent++; });
+        defenders.forEach((u, i) => orderMove(u, ENEMY_BASE.x + (i % 2 ? 120 : -120), ENEMY_BASE.y + 140, i, defenders.length));
+        if (sent > 0) {
+          ai.wavesSent++; ai.waveWarned = false;
+          ai.waveTimer = elapsed >= 765 ? rand(45, 60) : rand(65, 90);
+        } else ai.waveTimer = rand(10, 15); // 0 successful sends: retry soon, counts unchanged
+      } else {
+        // squad < 5 or no target: wave does not silently vanish — retry soon (T4.8).
+        ai.waveTimer = rand(10, 15);
+      }
+    }
+  }
+  // Wave warning: only CURRENT visibility to the player (unit sight / 260 of
+  // built buildings), NOT explored fog (T4.6).
   if (!ai.waveWarned && units.some(u => u.team==="red" && u.type!=="peon" && !u.dead &&
-      dist(u.x, u.y, PLAYER_BASE.x, PLAYER_BASE.y) < 700 && isVisible(u))) {
+      seenByTeam(u, "blue"))) {
     ai.waveWarned = true;
     showHint("⚠️ Вражеская волна приближается к вашей базе!");
   }
 }
 function checkEnd() {
   if (gameOver) return;
-  const myTH = buildings.find(b => b.team==="blue" && b.type==="townHall");
-  const enTH = buildings.find(b => b.team==="red" && b.type==="townHall");
-  if (!myTH || myTH.dead) endGame(false, "Ваша Ратуша разрушена. Королевство пало...");
-  else if (!enTH || enTH.dead) endGame(true, "Вражеская Ратуша разрушена! Победа!");
+  // Collect living Town Halls first (T4.10): a second living Town Hall saves
+  // a team even when the first is destroyed; a Town Hall under construction
+  // still counts as living. Both absent/dead in one frame is a draw.
+  const blueAlive = buildings.some(b => b.team === "blue" && b.type === "townHall" && !b.dead);
+  const redAlive = buildings.some(b => b.team === "red" && b.type === "townHall" && !b.dead);
+  if (!blueAlive && !redAlive) endGame("draw", "Обе Ратуши разрушены одновременно!");
+  else if (!blueAlive) endGame(false, "Ваша Ратуша разрушена. Королевство пало...");
+  else if (!redAlive) endGame(true, "Вражеская Ратуша разрушена! Победа!");
 }
 function endGame(win, text) {
   gameOver = true;
-  document.getElementById("endTitle").textContent = win ? "🏆 ПОБЕДА!" : "💀 ПОРАЖЕНИЕ";
-  document.getElementById("endTitle").style.color = win ? "#ffd94d" : "#ff5a4d";
+  if (win === "draw") {
+    document.getElementById("endTitle").textContent = "🤝 НИЧЬЯ";
+    document.getElementById("endTitle").style.color = "#ffd94d";
+  } else {
+    document.getElementById("endTitle").textContent = win ? "🏆 ПОБЕДА!" : "💀 ПОРАЖЕНИЕ";
+    document.getElementById("endTitle").style.color = win ? "#ffd94d" : "#ff5a4d";
+  }
   document.getElementById("endText").textContent = text + "  Время: " + fmtTime(elapsed);
   document.getElementById("endScreen").classList.remove("hidden");
-  beep(win ? 880 : 160, .4, "sine", .12);
+  beep(win === "draw" ? 440 : win ? 880 : 160, .4, "sine", .12);
 }
 
 /* ============================== WORLD GEN ============================== */
@@ -2523,6 +2871,8 @@ function buildTreeSprites() { // 12 variants: round/tall/wide + pine, each full 
 function generateWorld() {
   const makeMine = (x, y, amount) => mines.push({ id:entityId++, kind:"mine", team:null, x, y, amount, maxAmount:amount,
     hp:ECON.mineHp, maxHp:ECON.mineHp, armor:ECON.mineArmor, radius:34, flash:0, dead:false });
+  // BAL-8 (§2.7): mine volumes deliberately UNCHANGED — home mines 3000,
+  // contested expansion mines 2000. Do not rebalance here.
   makeMine(PLAYER_BASE.x+280, PLAYER_BASE.y-110, 3000);
   makeMine(ENEMY_BASE.x-280, ENEMY_BASE.y-110, 3000);
   makeMine(1600, 560, 2000); // contested expansion mines (WC2: neutral, take a 2nd Town Hall here)
@@ -2593,18 +2943,16 @@ function generateWorld() {
   const nearTrees = [...trees].sort((a,b) => dist(a.x,a.y,PLAYER_BASE.x,PLAYER_BASE.y) - dist(b.x,b.y,PLAYER_BASE.x,PLAYER_BASE.y));
   peons.slice(0,3).forEach(p => orderGather(p, mines[0], true));
   peons.slice(3,5).forEach((p,i) => orderGather(p, nearTrees[i] || trees[0], true));
-  // Enemy base
-  // Enemy start mirrors the player (TH + 6 peons, same resources), with only
-  // one instant barracks/tower/farm as a head start — not two of each plus
-  // free footmen, which used to put the AI ~4 minutes ahead at t=0.
+  // Enemy base — symmetric start (T4.9/BAL-1): only the Town Hall is
+  // instant; 6 peons (3 gold, 2 lumber, 1 idle), same 500/200 resources and
+  // foodCap 10. No instant barracks/tower/farm: the AI compensates by logic
+  // (first barracks from the first train tick), not by a head start.
   spawnBuilding("townHall", "red", ENEMY_BASE.x, ENEMY_BASE.y, true);
-  spawnBuilding("barracks", "red", ENEMY_BASE.x - 220, ENEMY_BASE.y - 80, true);
-  spawnBuilding("tower", "red", ENEMY_BASE.x - 180, ENEMY_BASE.y + 140, true);
-  spawnBuilding("farm", "red", ENEMY_BASE.x, ENEMY_BASE.y + 230, true);
-  for (let i=0;i<6;i++) {
-    const p = spawnUnit("peon", "red", ENEMY_BASE.x + rand(-90,90), ENEMY_BASE.y + 130 + rand(-20,30));
-    if (i < 4) orderGather(p, mines[1], true);
-  }
+  const redPeons = [];
+  for (let i=0;i<6;i++) redPeons.push(spawnUnit("peon", "red", ENEMY_BASE.x + rand(-90,90), ENEMY_BASE.y + 130 + rand(-20,30)));
+  redPeons.slice(0,3).forEach(p => orderGather(p, mines[1], true));
+  const redNearTrees = [...trees].sort((a,b) => dist(a.x,a.y,ENEMY_BASE.x,ENEMY_BASE.y) - dist(b.x,b.y,ENEMY_BASE.x,ENEMY_BASE.y));
+  redPeons.slice(3,5).forEach((p,i) => orderGather(p, redNearTrees[i] || trees[0], true));
   generateProps();
   updateFog();
 }
@@ -4101,7 +4449,8 @@ function initWorld() { // full reset: world generation + every run-scoped array/
   selSignature = "";
   const pbtn = $("pauseBtn"); if (pbtn) pbtn.innerHTML = ICONS.pause;
   clearModes();
-  ai = { trainTimer: 0, waveTimer: 160, towerTimer: 120, blueBaseKnown: false, waveWarned: true, wavesSent: 0 };
+  ai = { trainTimer: 0, waveTimer: 160, towerTimer: 120, blueBaseKnown: false, waveWarned: true, wavesSent: 0,
+    defendingUntil: 0, recallTimer: 0, expansionTried: false, expansionTHPlaced: false, expansionReassignedFor: 0 };
   exploredGrid.fill(0);
   fogExploredCanvas = fogVisibleCanvas = fogExplored = fogVisible = null;
   generateWorld();
