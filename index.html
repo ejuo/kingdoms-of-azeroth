@@ -258,6 +258,7 @@ let decor = [];          // non-collidable shrubs/pines, drawn but never picked 
 let props = [];          // barrels, carts, flags, torches, fences (visual) and solid boulders
 let fogExploredCanvas = null, fogVisibleCanvas = null, fogExplored = null, fogVisible = null, fogTimer = 0;
 let fogExploredCtx = null, fogVisibleCtx = null, fogExploredCanvasCtx = null, fogVisibleCanvasCtx = null;
+let fogPatchTmp = null, fogPatchTmpCtx = null; // scratch for masking the explored layer (see updateFog)
 // Two-layer fog of war: fogExplored (800x600, cumulative) + fogVisible (800x600, current sight).
 let exploredGrid = new Uint8Array(800 * 600); // 1 cell = 4 world px (FOG_W x FOG_H), rebuilt only from fogExplored in updateFog
 let treeSprites = null;  // prerendered canopy sprites, built once in buildTreeSprites()
@@ -645,6 +646,17 @@ function segmentFree(x1, y1, x2, y2, clear, exclude = null) {
   }
   return true;
 }
+/* Fences only: does the segment come within `FENCE_HW + clear` of any fence
+   segment? Thin walls are the one obstacle where two individually free
+   points can lie on opposite sides with nothing between them to slide
+   around: a step across a fence can never be made by push-out, unlike a
+   trunk/building step, whose waypoint is reachable by sliding. */
+function segmentBlockedByFence(x1, y1, x2, y2, clear) {
+  for (const p of propsInRect(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2), FENCE_HW + clear)) {
+    if (p.kind === "fence" && segSegDist(x1, y1, x2, y2, p.x1, p.y1, p.x2, p.y2) < FENCE_HW + clear) return true;
+  }
+  return false;
+}
 /* Grid-only blocked test: a tree blocks only its TRUNK (TREE_R + 8), not the
    canopy. With the uniform GRID_CLEAR (14) a grove of trees 44-53px apart
    becomes a sealed wall of blocked cells and interior trees are unreachable;
@@ -781,6 +793,13 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
       // T5.7 limits: <= 12 probes per anchor, <= 300 segmentFree calls per
       // findPath; on exhaustion fall back to the next cell centre (j = i),
       // exactly as before — never skip a cell the shortcut did not verify.
+      // Fence exception to that fallback: if even the next cell centre is
+      // across a fence from the anchor, emitting it pins the unit against
+      // the fence (push-out cancels the step, sliding parallel to the fence
+      // never reduces the distance to the waypoint). Skip that cell and
+      // keep the anchor instead — the next cell may be reachable around a
+      // fence end or through the gap. Trunk/building fallbacks still emit:
+      // followPath slides around those.
       let segCalls = 0;
       const smoothed = []; let anchor = { x: sx, y: sy }, i = 0;
       while (i < pts.length) {
@@ -790,7 +809,10 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
           probes++; segCalls++;
           if (segmentFree(anchor.x, anchor.y, pts[t].x, pts[t].y, clear)) { j = t; break; }
         }
-        if (j < 0) j = i; // next cell centre: progress, resolveCollision guards
+        if (j < 0) {
+          if (segmentBlockedByFence(anchor.x, anchor.y, pts[i].x, pts[i].y, clear)) { i++; continue; }
+          j = i; // next cell centre: progress, resolveCollision guards
+        }
         smoothed.push(pts[j]); anchor = pts[j]; i = j + 1;
       }
       // Final hop (T2.2): append the exact destination ONLY when the segment
@@ -802,6 +824,7 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
       if (!smoothed.length) return null;
       return smoothed;
     }
+    const cx0 = cur.x * TILE + TILE / 2, cy0 = cur.y * TILE + TILE / 2;
     for (const [dx, dy, cost] of DIRS) {
       const nx = cur.x + dx, ny = cur.y + dy;
       if (cellBlocked(nx, ny)) continue;
@@ -809,11 +832,22 @@ function findPath(sx, sy, tx, ty, clear = GRID_CLEAR, avoidCells = null) {
       // start or goal cell, or a replan toward the goal becomes impossible.
       if (avoidSet && key(nx, ny) !== startKey && key(nx, ny) !== goalKey && avoidSet.has(key(nx, ny))) continue;
       if (dx && dy && (cellBlocked(cur.x + dx, cur.y) || cellBlocked(cur.x, cur.y + dy))) continue;
-      // No per-step segment check here: a 40px step between cell centres can
-      // pass near a trunk even when a route exists offset from the centres,
-      // so rejecting it seals whole groves and findPath returns null. The
-      // coarse grid routes; string-pull verifies long shortcuts exactly and
-      // followPath slides along obstacles for the short cell-centre steps.
+      // Fence exception to the no-per-step-check rule below: a fence is a
+      // thin wall, so two individually free cell centres (both >= GRID_CLEAR
+      // from the segment) can lie on opposite sides of it — e.g. the base
+      // fences at y=1278 with free centres at y=1260 and y=1300. Routing
+      // across such a step hands followPath an unreachable waypoint and
+      // the unit presses against the fence. Fences only: rejecting a step
+      // that passes near a trunk would seal whole groves (grid reach 24 <
+      // continuous 31, route exists offset from the centres), so trunks,
+      // buildings and props keep the loose adjacency.
+      if (segmentBlockedByFence(cx0, cy0, nx * TILE + TILE / 2, ny * TILE + TILE / 2, clear)) continue;
+      // No per-step segment check here (beyond fences): a 40px step between
+      // cell centres can pass near a trunk even when a route exists offset
+      // from the centres, so rejecting it seals whole groves and findPath
+      // returns null. The coarse grid routes; string-pull verifies long
+      // shortcuts exactly and followPath slides along obstacles for the
+      // short cell-centre steps.
       const nk = key(nx, ny), ng = cur.g + cost;
       if (closed.has(nk) || ng >= (gScore.get(nk) ?? Infinity)) continue;
       gScore.set(nk, ng); came.set(nk, cur.k);
@@ -1414,6 +1448,7 @@ function spawnUnit(type, team, x, y) {
     finalAnchorX:null, finalAnchorY:null, finalAnchorSince:0,
     pathTopologyVersion:-1, avoidCell:null, repairPaid:false, repairStartHp:null, repairPaidCost:null,
     depositTarget:null, depositGoalX:null, depositGoalY:null, orderQueue: [] };
+  u.approachNodeId = 0; u.approachX = null; u.approachY = null; u.approachTried = [];
   // Spawn jitter (T2.9): up to 6 random offsets, first !pointBlocked at
   // radius+2; then iterative resolveCollision; if still blocked, fall back
   // to the nearest free point near the requested spawn.
@@ -1536,7 +1571,11 @@ function nearestDeposit(team, x, y, kind) {
    Returns null when no stand point exists around the node. A mine has no
    worker cap (as in WC2); a tree allows only one active harvester at a
    time (enforced in updateUnit). */
-function nodeApproach(u, node) {
+/* All free stand candidates around a harvest node, nearest-to-unit first
+   (in-work-range candidates preferred over outer rings). Returns [] when
+   no stand point exists. nodeApproach / gatherApproach pick from this list;
+   never re-derive "nearest" from scratch mid-leg — see gatherApproach. */
+function nodeApproachCandidates(u, node) {
   const baseR = node.kind === "mine" ? MINE_R + u.radius + 6 : TREE_R + u.radius + 6;
   // Full circle, expanding rings (T2.7); collect every free candidate and
   // return the one nearest the unit, instead of the first angle tried.
@@ -1548,7 +1587,6 @@ function nodeApproach(u, node) {
       cands.push({ x, y });
     }
   }
-  if (!cands.length) return null;
   // Prefer a stand point actually inside work range: the nearest-to-unit
   // candidate may sit on an outer ring (blocked inner rings) and then the
   // toNode arrival check would re-derive the same point forever.
@@ -1556,7 +1594,63 @@ function nodeApproach(u, node) {
   const inRange = cands.filter(c => dist(node.x, node.y, c.x, c.y) <= wr);
   const pool = inRange.length ? inRange : cands;
   pool.sort((p, q) => dist(u.x, u.y, p.x, p.y) - dist(u.x, u.y, q.x, q.y));
-  return pool[0];
+  return pool;
+}
+function nodeApproach(u, node, exclude = []) {
+  const ex = new Set(exclude.map(p => Math.round(p.x) + "," + Math.round(p.y)));
+  return nodeApproachCandidates(u, node).find(c => !ex.has(Math.round(c.x) + "," + Math.round(c.y))) || null;
+}
+/* Pinned approach (gather legs only). Re-deriving "nearest free candidate"
+   from the unit's CURRENT position on every push-out flips the stand
+   point to the opposite side of the tree as the unit is shoved around it,
+   and a generic tryReplan ring goal up to 56px from the approach point
+   then re-derives yet another side — the visible туда-сюда. So the first
+   free approach is pinned for the leg: re-approaches return to it while
+   it is still free and within work range, and only when it is blocked do
+   we take the next untried candidate (u.approachTried, keyed by node id).
+   Candidates within 20px of another gatherer already working this node
+   are deprioritised, so miners do not all stack on one stand point. */
+function gatherApproach(u, node, forceNext = false) {
+  const wr = nodeWorkRange(u, node);
+  if (!forceNext && u.approachNodeId === node.id && u.approachX != null &&
+      dist(node.x, node.y, u.approachX, u.approachY) <= wr + 18 &&
+      !pointBlocked(u.approachX, u.approachY, u.radius + 2)) {
+    if (Array.isArray(u.approachTried) &&
+        !u.approachTried.some(t => Math.round(t.x) + "," + Math.round(t.y) === Math.round(u.approachX) + "," + Math.round(u.approachY)))
+      u.approachTried.push({ x: u.approachX, y: u.approachY });
+    return { x: u.approachX, y: u.approachY };
+  }
+  const tried = (u.approachNodeId === node.id && Array.isArray(u.approachTried)) ? u.approachTried : [];
+  const cands = nodeApproachCandidates(u, node);
+  const occupied = p => units.some(o => o !== u && !o.dead && o.state === "gather" && o.node === node &&
+    (o.phase === "harvest" || o.phase === "toNode") && dist(o.x, o.y, p.x, p.y) < 20);
+  const pick = cands.find(c => !tried.some(t => Math.round(t.x) + "," + Math.round(t.y) === Math.round(c.x) + "," + Math.round(c.y)) && !occupied(c))
+    || cands.find(c => !tried.some(t => Math.round(t.x) + "," + Math.round(t.y) === Math.round(c.x) + "," + Math.round(c.y)))
+    || cands[0];
+  if (!pick) return null;
+  if (!tried.some(t => Math.round(t.x) + "," + Math.round(t.y) === Math.round(pick.x) + "," + Math.round(pick.y))) tried.push({ x: pick.x, y: pick.y });
+  u.approachNodeId = node.id; u.approachX = pick.x; u.approachY = pick.y; u.approachTried = tried;
+  return pick;
+}
+/* Set a path to a gather approach point, accepting it ONLY when the path
+   actually ends at the point (last waypoint within 12px). findPath may
+   return a path ending on a cell centre 20-40px short when the final
+   segment clips a neighbour trunk (T2.2); such a path looks successful
+   but followPath then exhausts into generic replans that move the goal
+   away from the node. Rejecting short paths here lets gatherPath fall
+   through to the next untried candidate instead. */
+function gatherPath(u, node, forceNext = false) {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const p = gatherApproach(u, node, forceNext);
+    if (!p) return false;
+    if (setPath(u, p.x, p.y)) {
+      const last = u.path && u.path[u.path.length - 1];
+      if (last && dist(last.x, last.y, p.x, p.y) <= 12) return true;
+    }
+    u.path = null; u.pathFailed = false; // short / failed path: candidate consumed, try next
+    forceNext = true;
+  }
+  return false;
 }
 /* Walk `delta` px along the expanded-rect perimeter (clockwise from the
    top-left corner). Used to spread simultaneous carriers along the wall
@@ -1763,6 +1857,7 @@ function clearOrderState(u, { keepLoad = false, keepNode = false } = {}) {
   u.avoidCell = null; u.avoidCells = []; u.repairPaid = false;
   u.repairStartHp = null; u.repairPaidCost = null;
   u.depositTarget = null; u.depositGoalX = null; u.depositGoalY = null;
+  u.approachNodeId = 0; u.approachX = null; u.approachY = null; u.approachTried = [];
   u.escaping = false; u.escapeCooldown = 0; u.stallReplanFailed = false;
   u.escapeAnchorX = null; u.escapeAnchorY = null; u.escapeAnchorSince = 0;
   u.origGoalX = null; u.origGoalY = null; u.goalShiftCount = 0; u.slideFlip = 0;
@@ -1902,11 +1997,14 @@ function orderGather(unit, node, auto = false) {
   if (node.kind === "mine" && node.amount <= 0) return false;
   clearOrderState(unit);
   unit.state = "gather"; unit.node = node; unit.phase = "toNode";
-  unit.autoLumber = !!auto; // explicit (right-click) orders: false; idle/AI/startup: true
-  const p = nodeApproach(unit, node);
-  if (!p) { unit.state = "idle"; unit.node = null; unit.phase = null; unit.pathFailed = false;
+  // Any gather order (manual right-click, queued, idle/AI/startup) marks the
+  // peon a lumber peon: when this node falls or the path fails, idle
+  // continues to the nearest other tree instead of standing idle forever.
+  // (auto is kept in the signature for callers; it no longer gates this.)
+  unit.autoLumber = true;
+  unit.approachNodeId = node.id; unit.approachX = null; unit.approachY = null; unit.approachTried = [];
+  if (!gatherPath(unit, node)) { unit.state = "idle"; unit.node = null; unit.phase = null; unit.pathFailed = false;
     unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return false; }
-  if (!setPath(unit, p.x, p.y)) { unit.nextPathRetry = elapsed + 2; unit.avoidNodeId = node.id; unit.avoidUntil = elapsed + 3; return false; }
   return true;
 }
 /* Formation offset (T2.10): concentric rings around the clicked point —
@@ -2250,6 +2348,29 @@ function attackMoveLeashBlocks(u, foe) {
   return dist(foe.x, foe.y, u.amGoalX, u.amGoalY) > u.sight ||
          dist(u.x, u.y, u.amGoalX, u.amGoalY) > u.sight;
 }
+/* Buildings-only variant of findEnemyInRange's tier 2 (wall metric).
+   attackMove uses it when the single best foe from findEnemyInRange is
+   leash-blocked: a far-away unit foe (tier 0/1, e.g. a fleeing peon)
+   masks the Town Hall (tier 2), and without this fallback the unit
+   walks to its wall formation goal and idles there forever (idle
+   aggression excludes buildings). */
+function findEnemyBuildingInRange(x, y, range, team) {
+  let best = null, bd = Infinity;
+  for (const b of buildings) if (b.team !== team && !b.dead) {
+    const gap = rectDist(x, y, b);
+    if (gap < range && gap < bd) { bd = gap; best = b; }
+  }
+  return best;
+}
+/* attackMove arrival (or retry exhaustion): a unit whose formation goal
+   was sanitized onto a wall must attack the building it is pressed
+   against, not go idle — idle aggression only looks for units. Same
+   wall gate as the "attack" state (rectDist <= range + radius). */
+function engageBuildingInAttackRange(u) {
+  const b = findEnemyBuildingInRange(u.x, u.y, u.range + u.radius + 1, u.team);
+  if (!b || rectDist(u.x, u.y, b) > u.range + u.radius) return false;
+  orderAttack(u, b); return true;
+}
 /* Ranged unit whose shot was refused for LOS: approach the target (stand
    point per T4.2 for buildings) and back off repathing for 1.0s instead of
    hammering the wall. Returns true when a path was set. */
@@ -2325,15 +2446,25 @@ function updateUnit(u, dt) {
       // stays set on the drop), do not re-engage a foe that still
       // violates the leash — return to the destination instead.
       if (foe && !attackMoveLeashBlocks(u, foe)) { orderAttack(u, foe); break; }
+      // Tier-mask fallback: the best foe above may be a leash-blocked unit
+      // (e.g. a fleeing peon beyond sight of the destination) while a
+      // building is in sight and leash-valid. Without this, the unit
+      // walks to its wall formation goal and idles against the wall.
+      if (foe && attackMoveLeashBlocks(u, foe)) {
+        const b = findEnemyBuildingInRange(u.x, u.y, u.sight, u.team);
+        if (b && !attackMoveLeashBlocks(u, b)) { orderAttack(u, b); break; }
+      }
       if (u.pathFailed) {
         if (elapsed < (u.nextPathRetry || 0)) break;
-        if (!attemptPathRetry(u)) { u.state = "idle"; u.pathFailed = false; u.path = null; u.retryCount = 0; u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false; }
+        if (!attemptPathRetry(u)) {
+          if (!engageBuildingInAttackRange(u)) { u.state = "idle"; u.pathFailed = false; u.path = null; u.retryCount = 0; u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false; }
+        }
         break;
       }
       if (!u.path && u.goalX != null) { setPath(u, u.goalX, u.goalY); break; }
       if (followPath(u, dt)) {
         if (u.pathFailed) schedulePathRetry(u);
-        else { u.state = "idle"; u.pathFailed = false; u.retryCount = 0; u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false; }
+        else if (!engageBuildingInAttackRange(u)) { u.state = "idle"; u.pathFailed = false; u.retryCount = 0; u.amGoalX = null; u.amGoalY = null; u.fromAttackMove = false; }
       }
       break; }
     case "attack": {
@@ -2427,7 +2558,15 @@ function updateUnit(u, dt) {
       if (u.phase === "toNode") {
         if (followPath(u, dt)) {
           if (u.pathFailed) {
-            u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.pathFailed = false; // carry is 0 here by invariant (see dropLoad)
+            // Do not idle on the first path failure: the path may have
+            // ended short of the goal (final hop clipped a neighbour trunk)
+            // and followPath's generic replan may have moved the goal away
+            // from the node. Try another untried approach point first;
+            // idle + avoidNodeId only when no approach remains. Carry is 0
+            // here by invariant (see dropLoad).
+            u.pathFailed = false; u.path = null;
+            if (gatherPath(u, node, true)) break; // stay in toNode, next approach
+            u.state = "idle"; u.node = null; u.phase = null; u.path = null;
             u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
           }
           // followPath verified the goal, but a replan may have nudged it:
@@ -2439,44 +2578,62 @@ function updateUnit(u, dt) {
             // here instead of re-deriving the same point forever.
             const reachedGoal = u.goalX != null && u.goalY != null &&
               dist(u.x, u.y, u.goalX, u.goalY) <= 12;
-            if (!reachedGoal) {
-              const p = nodeApproach(u, node);
-              if (p && setPath(u, p.x, p.y)) break; // stay in toNode, fresh free approach
+            // A tryReplan ring candidate can also move the goal up to 56px
+            // away from the approach point, landing the unit ~100px from the
+            // node with reachedGoal true. Accept only within the harvest
+            // push-out tolerance (workRange + 18, same as the harvest branch
+            // below); anything farther re-approaches via the pinned point.
+            // The bound must exceed the outer ring (workRange + 4): a unit
+            // pushed 1px past it would otherwise re-derive the very point
+            // it stands on and loop setPath/arrival forever.
+            if (!reachedGoal || dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node) + 18) {
+              if (gatherPath(u, node)) break; // stay in toNode, fresh free approach
               u.state = "idle"; u.node = null; u.phase = null; u.path = null;
               u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
             }
           }
           // One harvester per tree: others wait in place instead of stealing loads.
-          // Occupancy counts both harvest and toNode (GATH-2).
+          // Occupancy counts ONLY harvest: a peon still en route (toNode) or
+          // returning from a deposit must not block waiters already standing
+          // at the tree — counting toNode starved the queue (returning
+          // harvesters re-entered toNode and re-blocked it before any waiter
+          // could take over). Same-frame arrivals are still serialised by
+          // update order: the first sets harvest, the rest see busy.
           const busy = node.kind === "tree" && units.some(o => o !== u && !o.dead && o.state === "gather" &&
-            o.node === node && (o.phase === "harvest" || o.phase === "toNode"));
+            o.node === node && o.phase === "harvest");
           if (busy) { u.phase = "waitTree"; }
           else { u.phase = "harvest"; u.harvestTimer = node.kind === "mine" ? ECON.goldHarvest : ECON.lumberHarvest; }
         }
         else if (!u.path) { // topology invalidation: re-derive the approach (T2.3)
-          const p = nodeApproach(u, node);
-          if (p && setPath(u, p.x, p.y)) break;
+          if (gatherPath(u, node)) break;
           u.state = "idle"; u.node = null; u.phase = null; u.path = null;
           u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
         }
       } else if (u.phase === "waitTree") {
-        // Wait at the approach point (no repath spam every 0.4s); start as
-        // soon as the active harvester on this tree steps away.
-        const busy = units.some(o => o !== u && !o.dead && o.state === "gather" &&
-          o.node === node && (o.phase === "harvest" || o.phase === "toNode"));
-        if (!busy) {
-          if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node)) {
-            u.phase = "toNode"; const p = nodeApproach(u, node);
-            if (p && setPath(u, p.x, p.y)) break;
-            u.state = "idle"; u.node = null; u.phase = null; u.path = null;
-            u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3;
-          } else { u.phase = "harvest"; u.harvestTimer = node.kind === "mine" ? ECON.goldHarvest : ECON.lumberHarvest; }
+        // Walk back into work range FIRST, even while the tree is busy: a
+        // replan-shifted goal (or a separation push) can leave the waiter
+        // 60-100px away, where waiting never becomes harvest and the tree
+        // is exhausted by the time the harvester steps away.
+        if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node) + 18) {
+          u.phase = "toNode"; if (gatherPath(u, node)) break;
+          u.state = "idle"; u.node = null; u.phase = null; u.path = null;
+          u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3;
+        } else {
+          // Wait at the approach point (no repath spam every 0.4s); start as
+          // soon as the active harvester on this tree steps away. Harvest
+          // only: en-route (toNode) peons do not block the queue (see above).
+          const busy = units.some(o => o !== u && !o.dead && o.state === "gather" &&
+            o.node === node && o.phase === "harvest");
+          if (!busy) { u.phase = "harvest"; u.harvestTimer = node.kind === "mine" ? ECON.goldHarvest : ECON.lumberHarvest; }
         }
       } else if (u.phase === "harvest") {
         // Pushed away by separation / a falling neighbour: walk back before chopping.
-        if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node) + 10) {
-          u.phase = "toNode"; const p = nodeApproach(u, node);
-          if (p && setPath(u, p.x, p.y)) break;
+        // Tolerance is workRange+18 (not +10): separation pushes from a
+        // neighbour passing the stand point are up to ~24px, and at +10
+        // every such push flipped harvest->toNode->harvest. The pinned
+        // approach in gatherApproach keeps the walk-back to the same side.
+        if (dist(u.x, u.y, node.x, node.y) > nodeWorkRange(u, node) + 18) {
+          u.phase = "toNode"; if (gatherPath(u, node)) break;
           u.state = "idle"; u.node = null; u.phase = null; u.path = null;
           u.nextPathRetry = elapsed + 2; u.avoidNodeId = node.id; u.avoidUntil = elapsed + 3; break;
         }
@@ -2548,8 +2705,8 @@ function updateUnit(u, dt) {
             u.state = "idle"; u.node = null; u.phase = null; u.path = null; break;
           }
           u.phase = "toNode";
-          const p = nodeApproach(u, u.node);
-          if (!p || !setPath(u, p.x, p.y)) { u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 2; }
+          u.approachTried = []; // fresh leg: pinned point preferred, others retriable
+          if (!gatherPath(u, u.node)) { u.state = "idle"; u.node = null; u.phase = null; u.path = null; u.nextPathRetry = elapsed + 2; }
         } else if (!u.path) { // topology invalidation: re-derive the deposit approach
           const p = depositApproach(u, dep);
           if (p && setPath(u, p.x, p.y)) { u.depositTarget = dep; u.depositGoalX = p.x; u.depositGoalY = p.y; break; }
@@ -3659,6 +3816,9 @@ window.__worldDigest = function () {
 const FOG_W = 800, FOG_H = 600;
 function ensureFog() {
   if (fogExploredCanvas) return;
+  // Fresh (transparent) layer canvases: the bbox patch cache refers to the
+  // previous canvases' content, so the next updateFog must rebuild in full.
+  lastFogBbox = null;
   const mk = () => { const c = document.createElement("canvas"); c.width = FOG_W; c.height = FOG_H; return c; };
   fogExplored = mk(); fogVisible = mk(); fogExploredCanvas = mk(); fogVisibleCanvas = mk();
   fogExploredCtx = fogExplored.getContext("2d", { willReadFrequently: true });
@@ -3737,10 +3897,16 @@ function updateFog() {
   // No sources: fogExplored is unchanged, so exploredGrid already matches.
   const t2 = performance.now();
   // Explored layer: .38 "smoke" only where ever seen (fogExplored) and not
-  // currently visible (cut by fogVisible). source-in keeps the explored shape.
+  // currently visible (cut by fogVisible). The explored shape is masked via
+  // a patch-sized temp canvas, NOT with source-in on the layer itself:
+  // source-in/destination-in erase the destination everywhere outside the
+  // drawn rect, so a sub-rect patch would wipe the whole layer outside the
+  // union bbox on every updateFog (the square-framed fog). destination-in
+  // on the temp (whose rect is the whole temp) is safe, and source-over /
+  // destination-out on the layer only touch their dest rects.
   // T5.6 bbox patch: only the union of the current and previous stamp
   // bboxes can change (fogExplored is cumulative, fogVisible is zero outside
-  // its stamps), so clear/fill/source-in/destination-out run on that
+  // its stamps), so clear/fill/mask/destination-out run on that
   // sub-rectangle only - pixel-identical to a full rebuild when the blur
   // flag is off (a +3px halo is added when FOG_BLUR_EXPLORED is on).
   const prevFogBbox = lastFogBbox; // previous stamps, for old+new layer merges
@@ -3759,11 +3925,16 @@ function updateFog() {
   const lsw = lbx1 - lbx0 + 1, lsh = lby1 - lby0 + 1;
   fogExploredCanvasCtx.globalCompositeOperation = "source-over";
   fogExploredCanvasCtx.clearRect(lbx0, lby0, lsw, lsh);
-  fogExploredCanvasCtx.fillStyle = "rgba(6,12,4,.38)"; fogExploredCanvasCtx.fillRect(lbx0, lby0, lsw, lsh);
-  fogExploredCanvasCtx.globalCompositeOperation = "source-in";
-  if (FOG_BLUR_EXPLORED) fogExploredCanvasCtx.filter = "blur(2px)";
-  fogExploredCanvasCtx.drawImage(fogExplored, lbx0, lby0, lsw, lsh, lbx0, lby0, lsw, lsh);
-  if (FOG_BLUR_EXPLORED) fogExploredCanvasCtx.filter = "none";
+  if (!fogPatchTmp) { fogPatchTmp = document.createElement("canvas"); fogPatchTmpCtx = fogPatchTmp.getContext("2d"); }
+  if (fogPatchTmp.width !== lsw || fogPatchTmp.height !== lsh) { fogPatchTmp.width = lsw; fogPatchTmp.height = lsh; } // resize clears the temp
+  fogPatchTmpCtx.globalCompositeOperation = "source-over";
+  fogPatchTmpCtx.clearRect(0, 0, lsw, lsh);
+  fogPatchTmpCtx.fillStyle = "rgba(6,12,4,.38)"; fogPatchTmpCtx.fillRect(0, 0, lsw, lsh);
+  fogPatchTmpCtx.globalCompositeOperation = "destination-in";
+  if (FOG_BLUR_EXPLORED) fogPatchTmpCtx.filter = "blur(2px)";
+  fogPatchTmpCtx.drawImage(fogExplored, lbx0, lby0, lsw, lsh, 0, 0, lsw, lsh);
+  if (FOG_BLUR_EXPLORED) fogPatchTmpCtx.filter = "none";
+  fogExploredCanvasCtx.drawImage(fogPatchTmp, 0, 0, lsw, lsh, lbx0, lby0, lsw, lsh);
   fogExploredCanvasCtx.globalCompositeOperation = "destination-out";
   fogExploredCanvasCtx.drawImage(fogVisible, lbx0, lby0, lsw, lsh, lbx0, lby0, lsw, lsh);
   fogExploredCanvasCtx.globalCompositeOperation = "source-over";
